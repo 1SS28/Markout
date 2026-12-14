@@ -163,7 +163,8 @@ parsing and no network.
 - that a day replays exactly from its seed, that two quoters on the same day see the same fair value, and that the markouts sum to the day's PnL.
 
 `make check` also runs the experiment at 1 and 3 threads and fails unless the output is
-byte for byte the same.
+byte for byte the same. CI repeats it under AddressSanitizer with UBSan, and under
+ThreadSanitizer.
 
 ## Limits
 
