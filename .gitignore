@@ -1,0 +1,6 @@
+mm
+bench
+tests
+out/
+*.o
+*.dSYM/

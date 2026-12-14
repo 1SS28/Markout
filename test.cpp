@@ -1,0 +1,269 @@
+#include <cmath>
+#include <cstdio>
+#include <deque>
+#include <map>
+#include <vector>
+
+#include "book.h"
+#include "rng.h"
+
+static int failed = 0, passed = 0;
+
+#define CHECK(c)                                                       \
+    do {                                                               \
+        if (c) ++passed;                                               \
+        else {                                                         \
+            ++failed;                                                  \
+            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c);   \
+        }                                                              \
+    } while (0)
+#define NEAR(a, b, tol) CHECK(std::abs(double(a) - double(b)) <= (tol))
+
+static void test_rng() {
+    uint64_t x = 0;
+    CHECK(splitmix64(x) == 0xe220a8397b1dcdafull);  // the reference implementation's first output from 0
+    Rng a(42), b(42), c(43);
+    bool same = true, differ = false;
+    for (int i = 0; i < 1000; ++i) {
+        uint64_t va = a.next();
+        same &= va == b.next();
+        differ |= va != c.next();
+    }
+    CHECK(same);
+    CHECK(differ);
+
+    // sample moments within five standard errors
+    Rng r(7);
+    const int n = 1000000;
+    double sp = 0, sp2 = 0, sg = 0, sn = 0, sn2 = 0, umin = 1, umax = 0;
+    for (int i = 0; i < n; ++i) {
+        int k = r.poisson(0.3);
+        sp += k;
+        sp2 += k * k;
+        sg += r.geometric(0.35);
+        double z = r.normal();
+        sn += z;
+        sn2 += z * z;
+        double u = r.uniform();
+        umin = std::min(umin, u);
+        umax = std::max(umax, u);
+    }
+    double mp = sp / n;
+    NEAR(mp, 0.3, 5 * std::sqrt(0.3 / n));
+    NEAR(sp2 / n - mp * mp, 0.3, 0.005);
+    NEAR(sg / n, 0.65 / 0.35, 5 * std::sqrt(0.65) / 0.35 / std::sqrt(n));
+    NEAR(sn / n, 0, 5 / std::sqrt(n));
+    NEAR(sn2 / n, 1, 0.01);
+    CHECK(umin >= 0 && umax < 1);
+}
+
+static void test_ladder() {
+    Rng r(3);
+    bool up_ok = true, down_ok = true;
+    for (int trial = 0; trial < 200; ++trial) {
+        int32_t n = 1 + r.below(20000);
+        Ladder lad(n);
+        std::vector<bool> on(size_t(n), false);
+        int k = r.below(40);
+        for (int i = 0; i < k; ++i) {
+            int32_t at = r.below(n);
+            lad.set(at);
+            on[size_t(at)] = true;
+        }
+        for (int i = 0; i < k / 2; ++i) {
+            int32_t at = r.below(n);
+            lad.reset(at);
+            on[size_t(at)] = false;
+        }
+        for (int q = 0; q < 50; ++q) {
+            int32_t i = r.below(n + 2) - 1;
+            int32_t up = -1, down = -1;
+            for (int32_t j = std::max(0, i); j < n; ++j)
+                if (on[size_t(j)]) { up = j; break; }
+            for (int32_t j = std::min(n - 1, i); j >= 0; --j)
+                if (on[size_t(j)]) { down = j; break; }
+            up_ok &= lad.at_or_above(i) == up;
+            down_ok &= lad.at_or_below(i) == down;
+        }
+    }
+    CHECK(up_ok);
+    CHECK(down_ok);
+}
+
+static void test_book_basics() {
+    std::vector<Fill> f;
+    Book b(1000);
+    CHECK(b.best_bid() == Book::kNoBid && b.best_ask() == 1000);
+
+    // price then time: the better price trades first, then the older order at a price
+    OrderId a1 = b.limit(Side::Sell, 101, 2, 1, f);
+    OrderId a2 = b.limit(Side::Sell, 100, 2, 2, f);
+    OrderId a3 = b.limit(Side::Sell, 100, 2, 3, f);
+    CHECK(f.empty() && b.best_ask() == 100 && b.qty_at(Side::Sell, 100) == 4);
+    CHECK(b.ahead(a3) == 2 && b.ahead(a2) == 0);
+    CHECK(b.market(Side::Buy, 3, 9, f) == 3);
+    CHECK(f.size() == 2);
+    CHECK(f[0].maker == a2 && f[0].px == 100 && f[0].qty == 2 && f[0].maker_owner == 2 && f[0].taker_owner == 9);
+    CHECK(f[1].maker == a3 && f[1].qty == 1 && f[1].taker_side == Side::Buy);
+    CHECK(!b.live(a2) && b.live(a3) && b.qty_of(a3) == 1);
+
+    // a limit that crosses trades through levels at the resting prices, then rests the rest
+    f.clear();
+    OrderId bid = b.limit(Side::Buy, 102, 6, 4, f);
+    CHECK(f.size() == 2 && f[0].px == 100 && f[0].qty == 1 && f[1].px == 101 && f[1].qty == 2);
+    CHECK(b.live(bid) && b.qty_of(bid) == 3 && b.best_bid() == 102 && b.best_ask() == 1000);
+    CHECK(!b.live(a1) && b.orders() == 1);
+
+    // ioc never rests
+    f.clear();
+    CHECK(b.ioc(Side::Sell, 103, 5, 5, f) == 0 && f.empty() && b.best_ask() == 1000);
+    CHECK(b.ioc(Side::Sell, 102, 5, 5, f) == 3 && b.best_bid() == Book::kNoBid && b.orders() == 0);
+
+    // cancel from the middle of a queue keeps the others in order
+    f.clear();
+    OrderId q1 = b.limit(Side::Buy, 50, 1, 1, f), q2 = b.limit(Side::Buy, 50, 1, 2, f), q3 = b.limit(Side::Buy, 50, 1, 3, f);
+    CHECK(b.cancel(q2) && !b.cancel(q2));
+    CHECK(b.ahead(q3) == 1);
+    b.market(Side::Sell, 2, 9, f);
+    CHECK(f.size() == 2 && f[0].maker == q1 && f[1].maker == q3);
+
+    // a freed slot is reused under a new generation, so the old id stays dead
+    f.clear();
+    OrderId r1 = b.limit(Side::Buy, 60, 1, 1, f);
+    CHECK(b.cancel(r1));
+    OrderId r2 = b.limit(Side::Buy, 60, 1, 1, f);
+    CHECK(uint32_t(r1) == uint32_t(r2) && r1 != r2);
+    CHECK(!b.live(r1) && !b.cancel(r1) && b.live(r2));
+
+    // best prices recover across wide gaps, which exercises the summary bits
+    b.clear();
+    b.limit(Side::Buy, 5, 1, 1, f);
+    OrderId top = b.limit(Side::Buy, 900, 1, 1, f);
+    b.limit(Side::Sell, 995, 1, 1, f);
+    OrderId low = b.limit(Side::Sell, 910, 1, 1, f);
+    CHECK(b.best_bid() == 900 && b.best_ask() == 910);
+    b.cancel(top);
+    b.cancel(low);
+    CHECK(b.best_bid() == 5 && b.best_ask() == 995);
+    CHECK(b.bid_at_or_below(4) == Book::kNoBid && b.ask_at_or_above(996) == 1000);
+
+    // bad input is refused
+    CHECK(b.limit(Side::Buy, -1, 1, 1, f) == kNoOrder && b.limit(Side::Buy, 1000, 1, 1, f) == kNoOrder);
+    CHECK(b.limit(Side::Buy, 10, 0, 1, f) == kNoOrder && b.market(Side::Buy, 0, 1, f) == 0);
+}
+
+// a slow book that is obviously right, to check the fast one against
+struct RefBook {
+    struct O {
+        OrderId id;
+        int32_t qty;
+        uint32_t owner;
+    };
+    std::map<int32_t, std::deque<O>> side[2];
+
+    int32_t best(int s) const {
+        if (side[s].empty()) return s == 0 ? Book::kNoBid : -2;
+        return s == 0 ? side[0].rbegin()->first : side[1].begin()->first;
+    }
+    void match(Side s, int32_t px, int32_t& qty, uint32_t owner, std::vector<Fill>& out) {
+        int far = s == Side::Buy ? 1 : 0;
+        auto& book = side[far];
+        while (qty > 0 && !book.empty()) {
+            auto it = far ? book.begin() : std::prev(book.end());
+            if (far ? it->first > px : it->first < px) break;
+            auto& q = it->second;
+            while (qty > 0 && !q.empty()) {
+                int32_t t = std::min(qty, q.front().qty);
+                out.push_back(Fill{q.front().id, q.front().owner, owner, it->first, t, s});
+                qty -= t;
+                if ((q.front().qty -= t) == 0) q.pop_front();
+            }
+            if (q.empty()) book.erase(it);
+        }
+    }
+    void rest(Side s, int32_t px, int32_t qty, uint32_t owner, OrderId id) { side[int(s)][px].push_back(O{id, qty, owner}); }
+    bool cancel(OrderId id) {
+        for (auto& sd : side)
+            for (auto it = sd.begin(); it != sd.end(); ++it)
+                for (auto o = it->second.begin(); o != it->second.end(); ++o)
+                    if (o->id == id) {
+                        it->second.erase(o);
+                        if (it->second.empty()) sd.erase(it);
+                        return true;
+                    }
+        return false;
+    }
+    int32_t qty_at(int s, int32_t px) const {
+        auto it = side[s].find(px);
+        if (it == side[s].end()) return 0;
+        int32_t q = 0;
+        for (const O& o : it->second) q += o.qty;
+        return q;
+    }
+};
+
+static bool same(const std::vector<Fill>& a, const std::vector<Fill>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].maker != b[i].maker || a[i].px != b[i].px || a[i].qty != b[i].qty || a[i].maker_owner != b[i].maker_owner)
+            return false;
+    return true;
+}
+
+static void test_book_against_reference() {
+    const int32_t T = 256;
+    Book b(T, 16);
+    RefBook ref;
+    Rng r(11);
+    std::vector<OrderId> ids;
+    std::vector<Fill> f, g;
+    bool fills_ok = true, tops_ok = true, depth_ok = true, uncrossed = true, cancels_ok = true;
+    for (int step = 0; step < 200000; ++step) {
+        f.clear();
+        g.clear();
+        int op = r.below(10);
+        Side s = r.coin(0.5) ? Side::Buy : Side::Sell;
+        int32_t px = 100 + r.below(56) - 28, qty = 1 + r.below(5);
+        uint32_t owner = uint32_t(r.below(4));
+        if (op < 5) {
+            OrderId id = b.limit(s, px, qty, owner, f);
+            int32_t left = qty;
+            ref.match(s, px, left, owner, g);
+            if (left > 0) ref.rest(s, px, left, owner, id);
+            if (id != kNoOrder) ids.push_back(id);
+        } else if (op < 8 && !ids.empty()) {
+            size_t i = size_t(r.below(int32_t(ids.size())));
+            OrderId id = ids[i];
+            cancels_ok &= b.cancel(id) == ref.cancel(id);
+            ids[i] = ids.back();
+            ids.pop_back();
+        } else if (op < 9) {
+            b.market(s, qty, owner, f);
+            ref.match(s, s == Side::Buy ? T - 1 : 0, qty, owner, g);
+        } else {
+            b.ioc(s, px, qty, owner, f);
+            ref.match(s, px, qty, owner, g);
+        }
+        fills_ok &= same(f, g);
+        int32_t ra = ref.best(1);
+        tops_ok &= b.best_bid() == ref.best(0) && b.best_ask() == (ra == -2 ? T : ra);
+        uncrossed &= b.best_bid() < b.best_ask();
+        if (step % 97 == 0)
+            for (int32_t p = 60; p < 140; ++p)
+                depth_ok &= b.qty_at(Side::Buy, p) == ref.qty_at(0, p) && b.qty_at(Side::Sell, p) == ref.qty_at(1, p);
+    }
+    CHECK(fills_ok);
+    CHECK(tops_ok);
+    CHECK(depth_ok);
+    CHECK(uncrossed);
+    CHECK(cancels_ok);
+}
+
+int main() {
+    test_rng();
+    test_ladder();
+    test_book_basics();
+    test_book_against_reference();
+    std::printf("%d passed, %d failed\n", passed, failed);
+    return failed ? 1 : 0;
+}
