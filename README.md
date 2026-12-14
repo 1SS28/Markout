@@ -1,6 +1,7 @@
 # Markout
 
-A limit order book and matching engine in C++20.
+A limit order book and matching engine in C++20, and a market-making simulator that
+trades on it.
 
 ## Running
 
@@ -52,7 +53,9 @@ parsing and no network.
 
 - the book against a slow `std::map` reference book on 200,000 random operations: every fill, best price and depth must match;
 - the bitset's next-price search against brute force;
-- the random number generator against splitmix64's reference output, and every sampler's mean and variance.
+- the random number generator against splitmix64's reference output, and every sampler's mean and variance;
+- the quoter's formulas by hand, and that its quotes never cross each other or the book, over 100,000 random states;
+- that a day replays exactly from its seed, that two quoters on the same day see the same fair value, and that the markouts sum to the day's PnL.
 
 ## Layout
 
@@ -60,6 +63,8 @@ parsing and no network.
 |---|---|
 | `book.h` | order book, matching, the price bitset |
 | `rng.h` | xoshiro256** and the samplers |
+| `stats.h` | summaries and least squares through the normal equations |
+| `sim.h`, `sim.cpp` | the market, the quoters, one simulated day |
 | `bench.cpp` | the engine benchmark |
 | `test.cpp` | the tests |
 | `results/` | the output of `make results` |

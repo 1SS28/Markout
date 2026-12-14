@@ -6,6 +6,8 @@
 
 #include "book.h"
 #include "rng.h"
+#include "sim.h"
+#include "stats.h"
 
 static int failed = 0, passed = 0;
 
@@ -259,11 +261,108 @@ static void test_book_against_reference() {
     CHECK(cancels_ok);
 }
 
+static void test_ols_and_stats() {
+    Ols o(3);
+    Rng r(5);
+    for (int i = 0; i < 1000; ++i) {
+        double x[3] = {1, r.normal(), r.normal()};
+        o.add(x, 2 - 3 * x[1] + 0.5 * x[2]);
+    }
+    std::vector<double> b = o.solve();
+    NEAR(b[0], 2, 1e-9);
+    NEAR(b[1], -3, 1e-9);
+    NEAR(b[2], 0.5, 1e-9);
+    NEAR(o.r2(b), 1, 1e-9);
+
+    Summary s = summarize({1, 2, 3, 4});
+    NEAR(s.mean, 2.5, 1e-12);
+    NEAR(s.sd, std::sqrt(5.0 / 3), 1e-12);
+    CHECK(quantile({5, 1, 4, 2, 3}, 0.5) == 3);
+}
+
+static View view(double mid, int32_t bid, int32_t ask, int inv) {
+    return View{0, bid, ask, 5, 5, mid, {1, 0, 0, 0, 0}, inv};
+}
+
+static void test_quoter() {
+    Quoter fixed;
+    fixed.half = 0.5;
+    Quotes q = fixed.quote(view(100.5, 100, 101, 0));
+    CHECK(q.bid == 100 && q.ask == 101 && q.bid_on && q.ask_on);
+
+    Quoter as;
+    as.kind = Quoter::Inventory;
+    as.gamma = 0.01;
+    as.var = 0.3;
+    as.k = 1.9;
+    as.horizon = 300;
+    // reservation price r = mid - q γ σ² τ, half-spread γσ²τ/2 + ln(1 + γ/k)/γ
+    double risk = 0.01 * 0.3 * 300, h = 0.5 * risk + std::log1p(0.01 / 1.9) / 0.01;
+    Quotes flat = as.quote(view(100.5, 90, 110, 0));
+    CHECK(flat.bid == int32_t(std::floor(100.5 - h)) && flat.ask == int32_t(std::ceil(100.5 + h)));
+    Quotes longq = as.quote(view(100.5, 90, 110, 4));
+    CHECK(longq.bid == int32_t(std::floor(100.5 - 4 * risk - h)) && longq.ask == int32_t(std::ceil(100.5 - 4 * risk + h)));
+    CHECK(longq.bid < flat.bid && longq.ask < flat.ask);  // long inventory leans both quotes down
+
+    // the hard limit stops the side that would add to inventory
+    Quotes full = as.quote(view(100.5, 100, 101, as.limit));
+    CHECK(!full.bid_on && full.ask_on);
+
+    // post only and never crossed, whatever the view
+    Rng r(9);
+    bool ok = true;
+    for (int i = 0; i < 100000; ++i) {
+        int32_t b = 1000 + r.below(10), a = b + 1 + r.below(4);
+        double m = 0.5 * (a + b);
+        Quoter qq = as;
+        qq.kind = Quoter::Flow;
+        qq.gamma = 0.0005 + 0.05 * r.uniform();
+        qq.beta[2] = 2 * r.normal();
+        View v = view(m, b, a, r.below(51) - 25);
+        v.x[2] = 3 * r.normal();
+        Quotes z = qq.quote(v);
+        ok &= z.bid < z.ask && z.bid < a && z.ask > b;
+    }
+    CHECK(ok);
+}
+
+static void test_sim() {
+    Params p;
+    p.steps = 3000;
+    p.warmup = 300;
+    Book book(p.ticks, 1024);
+    Quoter fixed, inv;
+    inv.kind = Quoter::Inventory;
+    inv.gamma = 0.005;
+    inv.var = 0.3;
+    inv.k = 1.9;
+
+    DayStats a = run_day(p, fixed, 1, 3, book), b = run_day(p, fixed, 1, 3, book), c = run_day(p, inv, 1, 3, book);
+    // same seed and day, same session
+    CHECK(a.pnl == b.pnl && a.fills == b.fills && a.markout[2] == b.markout[2] && a.volume == b.volume);
+    // a different quoter on the same day sees the same fair value path
+    CHECK(a.fair_move == c.fair_move);
+    CHECK(a.pnl != c.pnl);
+    // closing markouts add up to cash plus inventory at the close
+    NEAR(a.informed_pnl + a.noise_pnl, a.pnl, 1e-6);
+    NEAR(c.informed_pnl + c.noise_pnl, c.pnl, 1e-6);
+    CHECK(a.fills > 0 && a.informed_lots > 0 && a.noise_lots > 0);
+    CHECK(a.inv_max <= fixed.limit + p.mm_size);
+
+    // the regression's inputs come out one row per scored step
+    Ols fit(kFeatures);
+    run_day(p, fixed, 1, 3, book, &fit);
+    CHECK(fit.n() == size_t(p.steps - p.fair_horizon));
+}
+
 int main() {
     test_rng();
     test_ladder();
     test_book_basics();
     test_book_against_reference();
+    test_ols_and_stats();
+    test_quoter();
+    test_sim();
     std::printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }
