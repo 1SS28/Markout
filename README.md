@@ -16,13 +16,16 @@ simulated trading days held out from the 500 days used for tuning.
 
 ## Running
 
-    make            # mm, bench and tests; needs a C++20 compiler, nothing else
+    make            # every program; needs a C++20 compiler, nothing else
     make test       # unit tests
     make check      # unit tests, then checks the thread count changes no output
+    make data       # downloads Nasdaq's sample day (3.7 GB) and splits out eight stocks
     make results    # every number below, into results/; about a minute on 14 cores
 
 `./mm [days] [threads] [seed] [train_days]` and `./bench [messages] [replays] [seed]`
 take their settings on the command line. The defaults are what `make results` runs.
+The Nasdaq data isn't in the repo: `make data` fetches it from Nasdaq's public sample
+files.
 
 ## The market
 
@@ -159,6 +162,8 @@ parsing and no network.
 
 - the book against a slow `std::map` reference book on 200,000 random operations, including cancels of part of an order: every fill, best price, depth and front of queue must match;
 - the bitset's next-price search against a `std::set` on ladders of up to 3 million prices, dense and sparse;
+- the feed decoder's field offsets on hand-built messages, and that a message cut short stops it cleanly;
+- the feed replay on a scripted day: executions in and out of turn, a replace losing its place, unknown orders, orders off the ladder, crosses and hidden trades, and that the recorded operations rebuild the same book;
 - the random number generator against splitmix64's reference output, and every sampler's mean and variance;
 - the quoter's formulas by hand, and that its quotes never cross each other or the book, over 100,000 random states;
 - that a day replays exactly from its seed, that two quoters on the same day see the same fair value, and that the markouts sum to the day's PnL.
@@ -184,11 +189,15 @@ ThreadSanitizer.
 | File | What's there |
 |---|---|
 | `book.h` | order book, matching, the price bitset |
+| `itch.h` | the Nasdaq ITCH 5.0 decoder |
+| `feed.h` | replays the feed through the book, and checks it |
 | `rng.h` | xoshiro256** and the samplers |
 | `stats.h` | summaries and least squares through the normal equations |
 | `timing.h` | the clock, fences and per-operation timing |
 | `sim.h`, `sim.cpp` | the market, the quoters, one simulated day |
 | `mm.cpp` | calibration, the γ search, the held-out comparison |
 | `bench.cpp` | the engine benchmark |
+| `extract.cpp` | splits the day's feed by stock |
+| `fetch.sh` | downloads the Nasdaq sample day |
 | `test.cpp` | the tests |
 | `results/` | the output of `make results` |

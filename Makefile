@@ -3,8 +3,9 @@ CXXFLAGS ?= -O2 -Wall -Wextra -pthread
 STD = -std=c++20
 
 HEADERS = book.h rng.h stats.h sim.h
+STOCKS = AAPL MSFT INTC CSCO AMD QQQ AMZN SIRI
 
-all: mm bench tests
+all: mm bench tests extract
 
 mm: mm.cpp sim.cpp $(HEADERS)
 	$(CXX) $(STD) $(CXXFLAGS) -o $@ mm.cpp sim.cpp
@@ -12,8 +13,11 @@ mm: mm.cpp sim.cpp $(HEADERS)
 bench: bench.cpp book.h rng.h timing.h
 	$(CXX) $(STD) $(CXXFLAGS) -o $@ bench.cpp
 
-tests: test.cpp sim.cpp $(HEADERS)
+tests: test.cpp sim.cpp $(HEADERS) itch.h feed.h
 	$(CXX) $(STD) $(CXXFLAGS) -o $@ test.cpp sim.cpp
+
+extract: extract.cpp itch.h
+	$(CXX) $(STD) $(CXXFLAGS) -o $@ extract.cpp
 
 test: tests
 	./tests
@@ -27,12 +31,17 @@ check: tests mm
 	cmp out/threads1.md out/threads3.md
 	@echo "same results at 1 and 3 threads"
 
+# nasdaq's feed for 30 july 2019 (3.66 GB), split into one file per stock
+data: extract
+	sh fetch.sh
+	gzip -dc data/07302019.NASDAQ_ITCH50.gz | ./extract data $(STOCKS)
+
 # every number in the README: about a minute on 14 cores
 results: mm bench
 	./bench > results/bench.md
 	./mm > results/mm.md
 
 clean:
-	rm -rf mm bench tests out
+	rm -rf mm bench tests extract out
 
-.PHONY: all test check results clean
+.PHONY: all test check data results clean

@@ -1,6 +1,8 @@
 mm
 bench
 tests
+extract
 out/
 *.o
 *.dSYM/
+data/

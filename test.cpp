@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "book.h"
+#include "feed.h"
+#include "itch.h"
 #include "rng.h"
 #include "sim.h"
 #include "stats.h"
@@ -304,6 +306,182 @@ static void test_ols_and_stats() {
     CHECK(quantile({5, 1, 4, 2, 3}, 0.5) == 3);
 }
 
+// itch messages built by hand, big endian, to the 5.0 spec's layouts
+static void be(std::vector<uint8_t>& v, uint64_t x, int bytes) {
+    for (int i = bytes - 1; i >= 0; --i) v.push_back(uint8_t(x >> (8 * i)));
+}
+static std::vector<uint8_t> head(char type, uint64_t ns) {
+    std::vector<uint8_t> v{uint8_t(type)};
+    be(v, 7, 2);  // stock locate
+    be(v, 0, 2);  // tracking number
+    be(v, ns, 6);
+    return v;
+}
+static void sym(std::vector<uint8_t>& v) {
+    for (char c : std::string("TEST    ")) v.push_back(uint8_t(c));
+}
+
+struct Feedtape {
+    std::vector<uint8_t> bytes;
+    uint64_t ns = 1000;
+    void put(const std::vector<uint8_t>& m) {
+        be(bytes, m.size(), 2);
+        bytes.insert(bytes.end(), m.begin(), m.end());
+        ns += 10;
+    }
+    void add(uint64_t ref, char side, uint32_t shares, uint32_t price) {
+        auto m = head('A', ns);
+        be(m, ref, 8);
+        m.push_back(uint8_t(side));
+        be(m, shares, 4);
+        sym(m);
+        be(m, price, 4);
+        put(m);
+    }
+    void exec(uint64_t ref, uint32_t shares) {
+        auto m = head('E', ns);
+        be(m, ref, 8);
+        be(m, shares, 4);
+        be(m, 99, 8);
+        put(m);
+    }
+    void exec_at(uint64_t ref, uint32_t shares, char printable, uint32_t price) {
+        auto m = head('C', ns);
+        be(m, ref, 8);
+        be(m, shares, 4);
+        be(m, 99, 8);
+        m.push_back(uint8_t(printable));
+        be(m, price, 4);
+        put(m);
+    }
+    void cancel(uint64_t ref, uint32_t shares) {
+        auto m = head('X', ns);
+        be(m, ref, 8);
+        be(m, shares, 4);
+        put(m);
+    }
+    void del(uint64_t ref) {
+        auto m = head('D', ns);
+        be(m, ref, 8);
+        put(m);
+    }
+    void replace(uint64_t ref, uint64_t to, uint32_t shares, uint32_t price) {
+        auto m = head('U', ns);
+        be(m, ref, 8);
+        be(m, to, 8);
+        be(m, shares, 4);
+        be(m, price, 4);
+        put(m);
+    }
+    void hidden(uint32_t shares, uint32_t price) {
+        auto m = head('P', ns);
+        be(m, 0, 8);
+        m.push_back('B');
+        be(m, shares, 4);
+        sym(m);
+        be(m, price, 4);
+        be(m, 99, 8);
+        put(m);
+    }
+    void cross(uint64_t shares, uint32_t price) {
+        auto m = head('Q', ns);
+        be(m, shares, 8);
+        sym(m);
+        be(m, price, 4);
+        be(m, 99, 8);
+        m.push_back('C');
+        put(m);
+    }
+};
+
+static void test_itch() {
+    Feedtape t;
+    t.add(42, 'S', 300, 1234500);
+    t.replace(42, 43, 200, 1234600);
+    t.exec_at(43, 50, 'Y', 1234700);
+    t.cross(1000000, 1234800);
+    std::vector<itch::Msg> got;
+    size_t n;
+    bool lengths = true;
+    for (itch::Reader r{t.bytes.data(), t.bytes.data() + t.bytes.size()}; const uint8_t* p = r.next(n);) {
+        itch::Msg m;
+        lengths &= n == itch::length(char(p[0])) && itch::decode(p, n, m);
+        got.push_back(m);
+    }
+    CHECK(lengths && got.size() == 4);
+    CHECK(got[0].type == 'A' && got[0].locate == 7 && got[0].ns == 1000 && got[0].ref == 42 && got[0].side == 'S' &&
+          got[0].shares == 300 && got[0].price == 1234500);
+    CHECK(got[1].type == 'U' && got[1].ref == 42 && got[1].new_ref == 43 && got[1].shares == 200 && got[1].price == 1234600);
+    CHECK(got[2].type == 'C' && got[2].ref == 43 && got[2].shares == 50 && got[2].code == 'Y' && got[2].price == 1234700);
+    CHECK(got[3].type == 'Q' && got[3].shares == 1000000 && got[3].price == 1234800);
+    CHECK(itch::stock(reinterpret_cast<const uint8_t*>("AAPL    ")) == "AAPL");
+
+    // a frame cut short ends the walk instead of reading past the buffer
+    itch::Reader cut{t.bytes.data(), t.bytes.data() + t.bytes.size() - 1};
+    int whole = 0;
+    while (cut.next(n)) ++whole;
+    CHECK(whole == 3);
+}
+
+static void test_feed() {
+    Feedtape t;
+    t.add(1, 'B', 100, 50000);  // $5.00, tick 500
+    t.add(2, 'B', 200, 50000);
+    t.add(3, 'S', 100, 50100);
+    t.exec(1, 50);       // the front of the queue: through the engine's matching
+    t.exec(2, 100);      // behind order 1: nasdaq said so, so it goes to order 2
+    t.cancel(1, 50);     // the rest of order 1
+    t.add(4, 'B', 100, 50000);
+    t.replace(2, 5, 300, 50000);  // to the back, behind order 4
+    t.exec(4, 100);
+    t.exec(5, 300);
+    t.del(99);           // never added
+    t.add(6, 'S', 100, 200000);  // $20.00, past a 1000 tick ladder
+    t.del(6);
+    t.exec_at(3, 100, 'N', 50200);
+    t.hidden(500, 50050);
+    t.cross(1000, 50100);
+
+    Feed f(1000);
+    std::vector<Op> ops;
+    f.ops = &ops;
+    std::vector<Event> ev;
+    std::vector<int32_t> bid_qty;
+    size_t n;
+    itch::Msg m;
+    for (itch::Reader r{t.bytes.data(), t.bytes.data() + t.bytes.size()}; const uint8_t* p = r.next(n);) {
+        itch::decode(p, n, m);
+        ev.push_back(f.apply(m));
+        bid_qty.push_back(f.book.qty_at(Side::Buy, 500));
+    }
+    const FeedChecks& c = f.checks;
+    CHECK(c.adds == 5 && c.executions == 4 && c.in_line == 3);
+    CHECK(c.unknown == 1 && c.off_ladder == 1 && c.with_price == 1 && c.hidden == 1 && c.crosses == 1);
+    CHECK(bid_qty[3] == 250 && bid_qty[4] == 150 && bid_qty[5] == 100 && bid_qty[7] == 400 && bid_qty[9] == 0);
+    CHECK(ev[3].kind == Event::Trade && ev[3].px == 500 && ev[3].shares == 50 && ev[3].sgn == 1);
+    CHECK(ev[13].kind == Event::Cross && ev[14].kind == Event::Trade && ev[14].sgn == 0 && ev[14].px == 500.5);
+    CHECK(f.book.orders() == 0 && f.book.best_bid() == Book::kNoBid && f.book.best_ask() == f.book.ticks());
+
+    // the recorded operations rebuild the same book on their own
+    Book b(1000);
+    std::vector<Fill> fl;
+    bool live = true;
+    for (const Op& o : ops) {
+        if (o.kind != Op::Add && o.kind != Op::Execute) live &= b.live(o.id);
+        switch (o.kind) {
+        case Op::Add: b.limit(o.side, o.px, o.qty, 0, fl); break;
+        case Op::Delete: b.cancel(o.id); break;
+        case Op::Reduce: b.reduce(o.id, o.qty); break;
+        case Op::Execute: b.ioc(o.side, o.px, o.qty, 0, fl); break;
+        case Op::Replace:
+            b.cancel(o.id);
+            b.limit(o.side, o.px, o.qty, 0, fl);
+            break;
+        }
+    }
+    CHECK(live && b.orders() == 0 && ops.size() == 11);
+}
+
 static View view(double mid, int32_t bid, int32_t ask, int inv) {
     return View{0, bid, ask, 5, 5, mid, {1, 0, 0, 0, 0}, inv};
 }
@@ -384,6 +562,8 @@ int main() {
     test_ladder();
     test_book_basics();
     test_book_against_reference();
+    test_itch();
+    test_feed();
     test_ols_and_stats();
     test_quoter();
     test_sim();
