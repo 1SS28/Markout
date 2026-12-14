@@ -19,24 +19,27 @@ struct Fill {
     Side taker_side;
 };
 
-// one bit per price, plus one bit per 64-price word, so the next non-empty level
-// is at most a few count-zeros away however sparse the book gets
+// one bit per price, one per 64 prices and one per 4,096, so the next non-empty level is a few
+// count-zeros away however sparse the book: a 4 million tick ladder has 16 words at the top
 class Ladder {
 public:
-    explicit Ladder(int32_t n) : lo_((n + 63) / 64), hi_((lo_.size() + 63) / 64), n_(n) {}
+    explicit Ladder(int32_t n)
+        : lo_(words(n)), mid_(words(int32_t(lo_.size()))), top_(words(int32_t(mid_.size()))), n_(n) {}
 
     void clear() {
         std::fill(lo_.begin(), lo_.end(), 0);
-        std::fill(hi_.begin(), hi_.end(), 0);
+        std::fill(mid_.begin(), mid_.end(), 0);
+        std::fill(top_.begin(), top_.end(), 0);
     }
     void set(int32_t i) {
         lo_[i >> 6] |= 1ull << (i & 63);
-        hi_[i >> 12] |= 1ull << ((i >> 6) & 63);
+        mid_[i >> 12] |= 1ull << ((i >> 6) & 63);
+        top_[i >> 18] |= 1ull << ((i >> 12) & 63);
     }
     void reset(int32_t i) {
-        uint64_t& w = lo_[i >> 6];
-        w &= ~(1ull << (i & 63));
-        if (!w) hi_[i >> 12] &= ~(1ull << ((i >> 6) & 63));
+        if (lo_[i >> 6] &= ~(1ull << (i & 63))) return;
+        if (mid_[i >> 12] &= ~(1ull << ((i >> 6) & 63))) return;
+        top_[i >> 18] &= ~(1ull << ((i >> 12) & 63));
     }
     // lowest set index >= i, or -1
     int32_t at_or_above(int32_t i) const {
@@ -44,17 +47,16 @@ public:
         if (i < 0) i = 0;
         int32_t w = i >> 6;
         if (uint64_t m = lo_[w] & (~0ull << (i & 63))) return (w << 6) + std::countr_zero(m);
-        int32_t j = w + 1;
-        if (j >= int32_t(lo_.size())) return -1;
-        for (int32_t h = j >> 6; h < int32_t(hi_.size()); ++h) {
-            uint64_t m = hi_[h];
-            if (h == (j >> 6)) m &= ~0ull << (j & 63);
-            if (m) {
-                int32_t lw = (h << 6) + std::countr_zero(m);
-                return (lw << 6) + std::countr_zero(lo_[lw]);
-            }
-        }
-        return -1;
+        if (++w >= int32_t(lo_.size())) return -1;
+        int32_t h = w >> 6;
+        if (uint64_t m = mid_[h] & (~0ull << (w & 63))) return first(lo_, (h << 6) + std::countr_zero(m));
+        if (++h >= int32_t(mid_.size())) return -1;
+        int32_t t = h >> 6;
+        uint64_t m = top_[t] & (~0ull << (h & 63));
+        while (!m)
+            if (++t < int32_t(top_.size())) m = top_[t];
+            else return -1;
+        return first(lo_, first(mid_, (t << 6) + std::countr_zero(m)));
     }
     // highest set index <= i, or -1
     int32_t at_or_below(int32_t i) const {
@@ -62,21 +64,25 @@ public:
         if (i >= n_) i = n_ - 1;
         int32_t w = i >> 6;
         if (uint64_t m = lo_[w] & (~0ull >> (63 - (i & 63)))) return (w << 6) + 63 - std::countl_zero(m);
-        int32_t j = w - 1;
-        if (j < 0) return -1;
-        for (int32_t h = j >> 6; h >= 0; --h) {
-            uint64_t m = hi_[h];
-            if (h == (j >> 6)) m &= ~0ull >> (63 - (j & 63));
-            if (m) {
-                int32_t lw = (h << 6) + 63 - std::countl_zero(m);
-                return (lw << 6) + 63 - std::countl_zero(lo_[lw]);
-            }
-        }
-        return -1;
+        if (--w < 0) return -1;
+        int32_t h = w >> 6;
+        if (uint64_t m = mid_[h] & (~0ull >> (63 - (w & 63)))) return last(lo_, (h << 6) + 63 - std::countl_zero(m));
+        if (--h < 0) return -1;
+        int32_t t = h >> 6;
+        uint64_t m = top_[t] & (~0ull >> (63 - (h & 63)));
+        while (!m)
+            if (--t >= 0) m = top_[t];
+            else return -1;
+        return last(lo_, last(mid_, (t << 6) + 63 - std::countl_zero(m)));
     }
 
 private:
-    std::vector<uint64_t> lo_, hi_;
+    static size_t words(int32_t bits) { return size_t((bits + 63) / 64); }
+    // the lowest and highest set bit of word w, as an index one level down
+    static int32_t first(const std::vector<uint64_t>& v, int32_t w) { return (w << 6) + std::countr_zero(v[size_t(w)]); }
+    static int32_t last(const std::vector<uint64_t>& v, int32_t w) { return (w << 6) + 63 - std::countl_zero(v[size_t(w)]); }
+
+    std::vector<uint64_t> lo_, mid_, top_;
     int32_t n_;
 };
 
@@ -129,6 +135,15 @@ public:
         if (L.head == kNil) emptied(sd, px);
         return true;
     }
+    // takes qty off a resting order without moving it in its queue, as a partial cancel does
+    bool reduce(OrderId id, int32_t qty) {
+        if (!live(id) || qty <= 0) return false;
+        Order& o = pool_[uint32_t(id)];
+        if (qty >= o.qty) return cancel(id);
+        o.qty -= qty;
+        levels_[int(o.side)][o.px].qty -= qty;
+        return true;
+    }
 
     bool live(OrderId id) const {
         uint32_t i = uint32_t(id);
@@ -136,6 +151,13 @@ public:
     }
     int32_t qty_of(OrderId id) const { return live(id) ? pool_[uint32_t(id)].qty : 0; }
     int32_t px_of(OrderId id) const { return live(id) ? pool_[uint32_t(id)].px : -1; }
+    Side side_of(OrderId id) const { return live(id) ? pool_[uint32_t(id)].side : Side::Buy; }
+    // the order first in line at a price
+    OrderId front(Side s, int32_t px) const {
+        if (px < 0 || px >= ticks_) return kNoOrder;
+        uint32_t h = levels_[int(s)][px].head;
+        return h == kNil ? kNoOrder : id_of(h);
+    }
     int32_t best_bid() const { return bid_; }  // kNoBid when empty
     int32_t best_ask() const { return ask_; }  // ticks() when empty
     int32_t ticks() const { return ticks_; }

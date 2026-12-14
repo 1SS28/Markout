@@ -9,7 +9,7 @@ all: mm bench tests
 mm: mm.cpp sim.cpp $(HEADERS)
 	$(CXX) $(STD) $(CXXFLAGS) -o $@ mm.cpp sim.cpp
 
-bench: bench.cpp book.h rng.h
+bench: bench.cpp book.h rng.h timing.h
 	$(CXX) $(STD) $(CXXFLAGS) -o $@ bench.cpp
 
 tests: test.cpp sim.cpp $(HEADERS)

@@ -123,9 +123,9 @@ because Fixed's inventory swamps everything.
 is a FIFO, a doubly linked list threaded through a pool of orders with a free list, so
 the steady state never allocates. An order id is its pool slot plus a generation
 counter. Cancel is O(1) with no hash map, and a stale id never cancels whoever reused
-the slot. The next best price after a level empties comes from a two-level bitset: one
-bit per price and one per 64 prices, so the search reads at most one summary word per
-4,096 prices however sparse the book is.
+the slot. The next best price after a level empties comes from a three-level bitset: one
+bit per price, one per 64 and one per 4,096, so finding it takes a few count-zeros
+however sparse the book is. A ladder of 4 million prices has 16 words at the top.
 
 From [results/bench.md](results/bench.md), on an Apple M5 Pro with clang 21 at -O2: a
 synthetic stream of 4 million messages (52% limit orders, 43% cancels, 5% market orders)
@@ -133,12 +133,12 @@ with 4,210 orders resting on average.
 
 | Messages | mean | p50 | p90 | p99 | p99.9 |
 |---|---:|---:|---:|---:|---:|
-| all | 8.9 ns | 8.3 ns | 14.9 ns | 28.0 ns | 47.5 ns |
-| limit | 6.3 ns | 5.7 ns | 9.8 ns | 22.6 ns | 42.0 ns |
-| cancel | 10.6 ns | 10.8 ns | 15.0 ns | 20.1 ns | 26.5 ns |
-| market | 20.7 ns | 18.8 ns | 30.6 ns | 48.8 ns | 70.9 ns |
+| all | 9.2 ns | 8.3 ns | 14.9 ns | 28.0 ns | 46.0 ns |
+| limit | 6.9 ns | 5.9 ns | 11.0 ns | 23.9 ns | 40.7 ns |
+| cancel | 10.5 ns | 10.8 ns | 14.9 ns | 20.1 ns | 25.3 ns |
+| market | 20.6 ns | 18.7 ns | 31.7 ns | 48.7 ns | 68.2 ns |
 
-Throughput is 59.8 million messages a second, replay harness included. Repeat runs
+Throughput is 59.7 million messages a second, replay harness included. Repeat runs
 move these by a few percent.
 
 Timing a 10 ns operation needs care, since the clock on Apple Silicon ticks every 41.7 ns.
@@ -146,8 +146,9 @@ The replay is deterministic, so each message is timed in each of 32 replays and
 averaged. A reading quantised to whole ticks is unbiased when the operation's phase
 against the clock is random, so the average resolves well below one tick. Fences keep
 the operation from overlapping the clock reads, and the measured cost of an empty timed
-region (42 ns) is subtracted. Averaging also removes scheduler noise: single reads,
-which keep it, have a p99.99 of 250 ns.
+region (42 ns) is subtracted. A reading over 1 µs means the thread lost its core
+mid-operation, and is left out of the average (0.0005% of readings). Single reads, which
+keep that noise, have a p99.99 of 250 ns.
 
 These are book operations alone: one thread, a book small enough to stay in cache, no
 parsing and no network.
@@ -156,8 +157,8 @@ parsing and no network.
 
 [test.cpp](test.cpp) checks:
 
-- the book against a slow `std::map` reference book on 200,000 random operations: every fill, best price and depth must match;
-- the bitset's next-price search against brute force;
+- the book against a slow `std::map` reference book on 200,000 random operations, including cancels of part of an order: every fill, best price, depth and front of queue must match;
+- the bitset's next-price search against a `std::set` on ladders of up to 3 million prices, dense and sparse;
 - the random number generator against splitmix64's reference output, and every sampler's mean and variance;
 - the quoter's formulas by hand, and that its quotes never cross each other or the book, over 100,000 random states;
 - that a day replays exactly from its seed, that two quoters on the same day see the same fair value, and that the markouts sum to the day's PnL.
@@ -185,6 +186,7 @@ ThreadSanitizer.
 | `book.h` | order book, matching, the price bitset |
 | `rng.h` | xoshiro256** and the samplers |
 | `stats.h` | summaries and least squares through the normal equations |
+| `timing.h` | the clock, fences and per-operation timing |
 | `sim.h`, `sim.cpp` | the market, the quoters, one simulated day |
 | `mm.cpp` | calibration, the γ search, the held-out comparison |
 | `bench.cpp` | the engine benchmark |

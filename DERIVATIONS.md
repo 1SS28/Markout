@@ -142,6 +142,13 @@ readings of ⌊d/Δ⌋Δ and ⌈d/Δ⌉Δ. Each reading is off by at most Δ, so
 Δ/2, and the mean of 32 replays has an sd of at most 41.7/(2√32) ≈ 3.7 ns. That spreads
 the percentiles a little but leaves the mean unbiased.
 
+Now and then the thread loses its core in the middle of a timed operation, to an
+interrupt or the scheduler, and the reading is 0.1 to 1.5 ms. Averaged over 32 replays,
+one of those still adds several µs, enough to own the p99.9. No book operation on these
+data takes a microsecond, so a reading over 1 µs is left out of its operation's average
+(all of them are kept only if every reading is over). That drops under 0.001% of
+readings, and the results files say how many.
+
 ## Sharpe
 
 Daily mean PnL ÷ daily sd × √252, for 252 trading days a year.

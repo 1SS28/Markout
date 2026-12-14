@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <deque>
 #include <map>
+#include <set>
 #include <vector>
 
 #include "book.h"
@@ -62,30 +63,28 @@ static void test_rng() {
 static void test_ladder() {
     Rng r(3);
     bool up_ok = true, down_ok = true;
-    for (int trial = 0; trial < 200; ++trial) {
-        int32_t n = 1 + r.below(20000);
+    for (int trial = 0; trial < 400; ++trial) {
+        // small dense ladders, and sparse ones past 262,144 prices so the top level has several words
+        int32_t n = trial % 2 ? 1 + r.below(20000) : 1 + r.below(3000000);
         Ladder lad(n);
-        std::vector<bool> on(size_t(n), false);
-        int k = r.below(40);
+        std::set<int32_t> on;
+        int k = r.below(trial % 2 ? 200 : 12);
         for (int i = 0; i < k; ++i) {
             int32_t at = r.below(n);
             lad.set(at);
-            on[size_t(at)] = true;
+            on.insert(at);
         }
         for (int i = 0; i < k / 2; ++i) {
-            int32_t at = r.below(n);
+            int32_t at = on.empty() || r.below(2) ? r.below(n) : *std::next(on.begin(), r.below(int32_t(on.size())));
             lad.reset(at);
-            on[size_t(at)] = false;
+            on.erase(at);
         }
         for (int q = 0; q < 50; ++q) {
             int32_t i = r.below(n + 2) - 1;
-            int32_t up = -1, down = -1;
-            for (int32_t j = std::max(0, i); j < n; ++j)
-                if (on[size_t(j)]) { up = j; break; }
-            for (int32_t j = std::min(n - 1, i); j >= 0; --j)
-                if (on[size_t(j)]) { down = j; break; }
-            up_ok &= lad.at_or_above(i) == up;
-            down_ok &= lad.at_or_below(i) == down;
+            auto a = on.lower_bound(std::max(0, i));
+            auto b = on.upper_bound(std::min(n - 1, i));
+            up_ok &= lad.at_or_above(i) == (a == on.end() ? -1 : *a);
+            down_ok &= lad.at_or_below(i) == (b == on.begin() ? -1 : *std::prev(b));
         }
     }
     CHECK(up_ok);
@@ -195,6 +194,23 @@ struct RefBook {
                     }
         return false;
     }
+    bool reduce(OrderId id, int32_t qty) {
+        for (auto& sd : side)
+            for (auto it = sd.begin(); it != sd.end(); ++it)
+                for (auto o = it->second.begin(); o != it->second.end(); ++o)
+                    if (o->id == id) {
+                        if ((o->qty -= qty) <= 0) {
+                            it->second.erase(o);
+                            if (it->second.empty()) sd.erase(it);
+                        }
+                        return true;
+                    }
+        return false;
+    }
+    OrderId front(int s, int32_t px) const {
+        auto it = side[s].find(px);
+        return it == side[s].end() ? kNoOrder : it->second.front().id;
+    }
     int32_t qty_at(int s, int32_t px) const {
         auto it = side[s].find(px);
         if (it == side[s].end()) return 0;
@@ -219,11 +235,11 @@ static void test_book_against_reference() {
     Rng r(11);
     std::vector<OrderId> ids;
     std::vector<Fill> f, g;
-    bool fills_ok = true, tops_ok = true, depth_ok = true, uncrossed = true, cancels_ok = true;
+    bool fills_ok = true, tops_ok = true, depth_ok = true, uncrossed = true, cancels_ok = true, fronts_ok = true;
     for (int step = 0; step < 200000; ++step) {
         f.clear();
         g.clear();
-        int op = r.below(10);
+        int op = r.below(11);
         Side s = r.coin(0.5) ? Side::Buy : Side::Sell;
         int32_t px = 100 + r.below(56) - 28, qty = 1 + r.below(5);
         uint32_t owner = uint32_t(r.below(4));
@@ -242,19 +258,27 @@ static void test_book_against_reference() {
         } else if (op < 9) {
             b.market(s, qty, owner, f);
             ref.match(s, s == Side::Buy ? T - 1 : 0, qty, owner, g);
-        } else {
+        } else if (op < 10) {
             b.ioc(s, px, qty, owner, f);
             ref.match(s, px, qty, owner, g);
+        } else if (!ids.empty()) {
+            // a partial cancel keeps the order's place; taking all of it removes it
+            OrderId id = ids[size_t(r.below(int32_t(ids.size())))];
+            int32_t take = 1 + r.below(3);
+            cancels_ok &= b.reduce(id, take) == ref.reduce(id, take);
         }
         fills_ok &= same(f, g);
         int32_t ra = ref.best(1);
         tops_ok &= b.best_bid() == ref.best(0) && b.best_ask() == (ra == -2 ? T : ra);
         uncrossed &= b.best_bid() < b.best_ask();
         if (step % 97 == 0)
-            for (int32_t p = 60; p < 140; ++p)
+            for (int32_t p = 60; p < 140; ++p) {
                 depth_ok &= b.qty_at(Side::Buy, p) == ref.qty_at(0, p) && b.qty_at(Side::Sell, p) == ref.qty_at(1, p);
+                fronts_ok &= b.front(Side::Buy, p) == ref.front(0, p) && b.front(Side::Sell, p) == ref.front(1, p);
+            }
     }
     CHECK(fills_ok);
+    CHECK(fronts_ok);
     CHECK(tops_ok);
     CHECK(depth_ok);
     CHECK(uncrossed);

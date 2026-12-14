@@ -6,17 +6,17 @@ The stream is 4000000 messages: 51.6% limit orders (3% of them priced to trade),
 
 ## Throughput
 
-59.8 million messages a second (median of 5 untimed passes, 67 ms each, the replay harness included).
+59.7 million messages a second (median of 5 untimed passes, 67 ms each, the replay harness included).
 
 ## Latency per message
 
-Each message is timed in each of 32 replays, averaged, and the clock's own cost (42.4 ns per timed region) is subtracted. The clock ticks every 41.0 ns, so single reads only resolve the tail.
+Each message is timed in each of 32 replays, averaged, and the clock's own cost (42.5 ns per timed region) is subtracted. The clock ticks every 41.0 ns, so single reads only resolve the tail. Readings over 1000 ns, where the thread lost its core, are left out of the average: 0.0005% of them.
 
 | Messages | count | mean | p50 | p90 | p99 | p99.9 |
 |---|---:|---:|---:|---:|---:|---:|
-| all | 4000000 | 8.9 ns | 8.3 ns | 14.9 ns | 28.0 ns | 47.5 ns |
-| limit | 2063907 | 6.3 ns | 5.7 ns | 9.8 ns | 22.6 ns | 42.0 ns |
-| cancel | 1736233 | 10.6 ns | 10.8 ns | 15.0 ns | 20.1 ns | 26.5 ns |
-| market | 199860 | 20.7 ns | 18.8 ns | 30.6 ns | 48.8 ns | 70.9 ns |
+| all | 4000000 | 9.2 ns | 8.3 ns | 14.9 ns | 28.0 ns | 46.0 ns |
+| limit | 2063907 | 6.9 ns | 5.9 ns | 11.0 ns | 23.9 ns | 40.7 ns |
+| cancel | 1736233 | 10.5 ns | 10.8 ns | 14.9 ns | 20.1 ns | 25.3 ns |
+| market | 199860 | 20.6 ns | 18.7 ns | 31.7 ns | 48.7 ns | 68.2 ns |
 
-Single reads, every replay pooled, clock cost included: p50 42 ns, p99 84 ns, p99.9 125 ns, p99.99 250 ns. These carry scheduler and interrupt noise that averaging removes.
+Single reads, every replay pooled, clock cost included: p50 42 ns, p99 84 ns, p99.9 84 ns, p99.99 250 ns. These carry scheduler and interrupt noise that averaging removes.
