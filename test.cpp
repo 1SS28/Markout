@@ -8,6 +8,7 @@
 #include "book.h"
 #include "feed.h"
 #include "itch.h"
+#include "micro.h"
 #include "rng.h"
 #include "sim.h"
 #include "stats.h"
@@ -482,6 +483,34 @@ static void test_feed() {
     CHECK(live && b.orders() == 0 && ops.size() == 11);
 }
 
+static void test_micro() {
+    // two imbalance states, one spread. from the heavy bid side: 6 steps with no move, 3 up a
+    // tick landing light, 1 down a tick staying heavy; the mirror images come for free
+    MicroPrice mp(2, 1);
+    int lo = mp.state(0.2, 1), hi = mp.state(0.8, 1);
+    CHECK(lo == 0 && hi == 1 && mp.state(0.5, 3) == -1);
+    for (int i = 0; i < 6; ++i) mp.add(hi, hi, 0);
+    for (int i = 0; i < 3; ++i) mp.add(hi, lo, 1);
+    mp.add(hi, hi, -1);
+    mp.solve(6);
+    // g1 = r / (1 - Q) = 0.2 / 0.4; B sends a move to the other state with odds 3:1, so each
+    // later term is -1/2 the one before
+    NEAR(mp.g1(hi), 0.5, 1e-12);
+    NEAR(mp.g1(lo), -0.5, 1e-12);
+    NEAR(mp.g(hi), 0.5 - 0.25 + 0.125 - 0.0625 + 0.03125 - 0.015625, 1e-12);
+    mp.solve(80);
+    NEAR(mp.g(hi), 1.0 / 3, 1e-12);
+    NEAR(mp.g(lo), -1.0 / 3, 1e-12);
+
+    MicroPrice half(2, 1), other(2, 1);
+    for (int i = 0; i < 6; ++i) half.add(hi, hi, 0);
+    for (int i = 0; i < 3; ++i) other.add(hi, lo, 1);
+    other.add(hi, hi, -1);
+    half.merge(other);
+    half.solve(80);
+    NEAR(half.g(hi), 1.0 / 3, 1e-12);
+}
+
 static View view(double mid, int32_t bid, int32_t ask, int inv) {
     return View{0, bid, ask, 5, 5, mid, {1, 0, 0, 0, 0}, inv};
 }
@@ -564,6 +593,7 @@ int main() {
     test_book_against_reference();
     test_itch();
     test_feed();
+    test_micro();
     test_ols_and_stats();
     test_quoter();
     test_sim();

@@ -34,6 +34,32 @@ inline double quantile(std::vector<double> x, double q) {
     return x[std::min(x.size() - 1, i == 0 ? 0 : i - 1)];
 }
 
+// solves a x = b for x by gaussian elimination with partial pivoting; a is n by n and b is
+// n by m, both row major
+inline std::vector<double> solve(std::vector<double> a, std::vector<double> b, int n, int m) {
+    for (int c = 0; c < n; ++c) {
+        int p = c;
+        for (int r = c + 1; r < n; ++r)
+            if (std::abs(a[r * n + c]) > std::abs(a[p * n + c])) p = r;
+        for (int j = 0; j < n; ++j) std::swap(a[c * n + j], a[p * n + j]);
+        for (int j = 0; j < m; ++j) std::swap(b[c * m + j], b[p * m + j]);
+        for (int r = c + 1; r < n; ++r) {
+            double f = a[r * n + c] / a[c * n + c];
+            if (f == 0) continue;
+            for (int j = c; j < n; ++j) a[r * n + j] -= f * a[c * n + j];
+            for (int j = 0; j < m; ++j) b[r * m + j] -= f * b[c * m + j];
+        }
+    }
+    std::vector<double> x(size_t(n) * size_t(m));
+    for (int r = n - 1; r >= 0; --r)
+        for (int j = 0; j < m; ++j) {
+            double s = b[r * m + j];
+            for (int k = r + 1; k < n; ++k) s -= a[r * n + k] * x[size_t(k * m + j)];
+            x[size_t(r * m + j)] = s / a[r * n + r];
+        }
+    return x;
+}
+
 // least squares through the normal equations; k is tiny here, so no qr
 class Ols {
 public:
@@ -53,29 +79,7 @@ public:
         yy_ += o.yy_;
         n_ += o.n_;
     }
-    // gaussian elimination with partial pivoting
-    std::vector<double> solve() const {
-        std::vector<double> a = xtx_, b = xty_;
-        for (int c = 0; c < k_; ++c) {
-            int p = c;
-            for (int r = c + 1; r < k_; ++r)
-                if (std::abs(a[r * k_ + c]) > std::abs(a[p * k_ + c])) p = r;
-            for (int j = 0; j < k_; ++j) std::swap(a[c * k_ + j], a[p * k_ + j]);
-            std::swap(b[c], b[p]);
-            for (int r = c + 1; r < k_; ++r) {
-                double f = a[r * k_ + c] / a[c * k_ + c];
-                for (int j = c; j < k_; ++j) a[r * k_ + j] -= f * a[c * k_ + j];
-                b[r] -= f * b[c];
-            }
-        }
-        std::vector<double> beta(k_);
-        for (int r = k_ - 1; r >= 0; --r) {
-            double s = b[r];
-            for (int j = r + 1; j < k_; ++j) s -= a[r * k_ + j] * beta[j];
-            beta[r] = s / a[r * k_ + r];
-        }
-        return beta;
-    }
+    std::vector<double> solve() const { return ::solve(xtx_, xty_, k_, 1); }
     // share of the variance of y around its mean explained by the fit (needs an intercept column first)
     double r2(const std::vector<double>& beta) const {
         double sse = yy_;

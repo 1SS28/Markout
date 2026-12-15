@@ -1,7 +1,7 @@
 # Markout
 
-A limit order book and matching engine in C++20, and a market-making simulator that
-trades on it.
+A limit order book and matching engine in C++20, checked against a day of Nasdaq's raw
+order feed, and a market-making simulator that trades on it.
 
 ## Goal
 
@@ -12,7 +12,8 @@ and whether reading the order flow helps.
 
 Everything runs on my own order book, so fills depend on price, queue position and
 who else is resting at the same price, not on a formula. Results come from 10,000
-simulated trading days held out from the 500 days used for tuning.
+simulated trading days held out from the 500 days used for tuning. A day of Nasdaq data
+checks the engine against real order flow and measures the same things on real stocks.
 
 ## Running
 
@@ -20,12 +21,13 @@ simulated trading days held out from the 500 days used for tuning.
     make test       # unit tests
     make check      # unit tests, then checks the thread count changes no output
     make data       # downloads Nasdaq's sample day (3.7 GB) and splits out eight stocks
-    make results    # every number below, into results/; about a minute on 14 cores
+    make real       # the Nasdaq results, into results/
+    make results    # the benchmark and the simulated market, into results/; about a minute on 14 cores
 
-`./mm [days] [threads] [seed] [train_days]` and `./bench [messages] [replays] [seed]`
-take their settings on the command line. The defaults are what `make results` runs.
-The Nasdaq data isn't in the repo: `make data` fetches it from Nasdaq's public sample
-files.
+`./mm [days] [threads] [seed] [train_days]`, `./bench [messages] [replays] [seed]` and
+`./nasdaq [-r replays] [-t targets.txt] files...` take their settings on the command line.
+The defaults are what the make targets run. The Nasdaq data isn't in the repo: `make data`
+fetches it from Nasdaq's public sample files.
 
 ## The market
 
@@ -154,7 +156,109 @@ mid-operation, and is left out of the average (0.0005% of readings). Single read
 keep that noise, have a p99.99 of 250 ns.
 
 These are book operations alone: one thread, a book small enough to stay in cache, no
-parsing and no network.
+parsing and no network. The next section runs the same engine on real order flow.
+
+## A day of Nasdaq
+
+Nasdaq publishes sample days of TotalView-ITCH 5.0, its raw order feed: every order added,
+cancelled, replaced or executed in every stock, stamped to the nanosecond. 30 July 2019 is
+282 million messages. `make data` downloads it, and [extract.cpp](extract.cpp) splits out
+eight stocks in 17 seconds: six whose spread is one tick most of the time (MSFT, INTC,
+CSCO, AMD, QQQ and SIRI), AAPL at one tick about half the time, and AMZN, whose spread
+averages 39 ticks. Everything below is in [results/nasdaq.md](results/nasdaq.md), and covers
+9:30 to 16:00 unless it says otherwise.
+
+### Rebuilding the book
+
+Every add, cancel, replace and execution goes through the engine, 7.3 million messages from
+4:00 to 20:00 across the eight stocks. Not one referred to an order the book didn't hold,
+and no new order was priced through the other side of the book.
+
+Nasdaq names the resting order each execution hit, which makes a strict test of
+price-time priority. In 201,859 of 202,964 executions (99.46%) it was the order the engine
+had first in line at the best price, so the engine's own matching filled it. The other
+1,105, mostly in AMZN and AAPL, were also at the best price, but a few lots back in the
+queue. The feed doesn't say why Nasdaq filled those out of turn.
+
+### The engine on real order flow
+
+| | mean | p50 | p99 | p99.9 |
+|---|---:|---:|---:|---:|
+| add | 11.8 ns | 11.7 ns | 26.2 ns | 45.5 ns |
+| cancel | 12.7 ns | 11.9 ns | 28.8 ns | 49.5 ns |
+| partial cancel | 16.1 ns | 15.8 ns | 31.5 ns | 39.1 ns |
+| execution | 22.0 ns | 22.2 ns | 39.0 ns | 45.6 ns |
+| replace | 23.0 ns | 23.3 ns | 41.6 ns | 49.5 ns |
+
+That's 7.2 million book operations, timed the same way as the synthetic benchmark above.
+End to end, decoding each message, finding its order in a hash map and updating the book,
+runs at 20 to 29 million messages a second depending on the stock.
+
+The real feed found a slow path the synthetic one never hit. At 4 a.m. Cisco's book held
+two to four orders, on a ladder of 4.2 million prices, the largest the program builds,
+because one order was priced at $199,999.99. When the best order left, finding the next price meant scanning 1,024 summary
+words, about 450 ns. A third level in the price bitset, one bit per 4,096 prices, cuts the
+worst case to 16 words, and Cisco's p99.9 fell from 381 ns to 40 ns.
+
+### Adverse selection
+
+For every displayed order that was hit, s·(mid h seconds later − fill price), per lot,
+with s = +1 when it was a bid. The edge is against the mid just before the fill.
+
+| Stock | edge | 1 s | 10 s | 60 s | lost by 60 s |
+|---|---:|---:|---:|---:|---:|
+| MSFT | 0.562 | −0.480 | −0.753 | −0.532 | 195% |
+| INTC | 0.504 | −0.318 | −0.338 | −0.389 | 177% |
+| AMD | 0.501 | −0.315 | −0.396 | −0.379 | 176% |
+| QQQ | 0.516 | −0.257 | −0.243 | −0.337 | 165% |
+| AAPL | 0.706 | −0.498 | −0.450 | −0.226 | 132% |
+| SIRI | 0.500 | −0.236 | −0.170 | −0.156 | 131% |
+| CSCO | 0.544 | −0.262 | −0.176 | −0.051 | 109% |
+
+On every stock, resting orders that got filled gave back more than their whole edge
+within a second. A one-tick stock's resting order earns half a tick when it's hit, and ten
+seconds later it's down 0.17 to 0.75 ticks. That's before Nasdaq's rebate for adding
+liquidity, roughly 0.2 to 0.3 cents a share, which the feed doesn't show. So quoting at
+the touch can only pay through something this table leaves out: the rebate, a place near
+the front of the queue, or knowing when to step away.
+
+### Queue imbalance and the micro-price
+
+I = bid size ÷ (bid size + ask size) at the touch, sampled at every change of the touch.
+How often the mid's next move was up:
+
+| Stock | I < 0.1 | 0.2–0.3 | 0.4–0.5 | 0.5–0.6 | 0.7–0.8 | ≥ 0.9 | "up when I > ½" right |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MSFT | 18% | 30% | 44% | 52% | 68% | 84% | 66.7% |
+| INTC | 14% | 35% | 47% | 53% | 66% | 86% | 64.7% |
+| QQQ | 14% | 30% | 45% | 51% | 69% | 85% | 68.1% |
+| AAPL | 30% | 39% | 47% | 55% | 64% | 74% | 61.4% |
+| AMZN | 40% | 44% | 54% | 49% | 54% | 59% | 55.6% |
+
+The imbalance is a strong one-move forecast on the one-tick stocks and a weak one on AMZN,
+where the spread averages 39 ticks and the queues at the touch hold under a lot.
+
+Stoikov's micro-price (2018) turns it into a price. It treats (I in tenths, spread) as a
+Markov chain and asks where the mid ends up once the imbalance has played out, which
+[DERIVATIONS.md](DERIVATIONS.md) works through. It's fitted on each stock's morning and
+scored on its afternoon. R² is against the plain mid, so 0 is no better than the mid:
+
+| Stock | next move: weighted mid | micro-price | 1 s: weighted | micro-price | 60 s: weighted | micro-price |
+|---|---:|---:|---:|---:|---:|---:|
+| MSFT | 0.138 | 0.159 | 0.094 | 0.087 | 0.005 | 0.004 |
+| INTC | 0.093 | 0.124 | 0.131 | 0.134 | 0.009 | 0.011 |
+| CSCO | 0.175 | 0.161 | 0.243 | 0.222 | 0.051 | 0.035 |
+| AMD | 0.144 | 0.147 | 0.177 | 0.163 | 0.029 | 0.019 |
+| QQQ | 0.173 | 0.204 | 0.098 | 0.103 | 0.005 | 0.005 |
+| AAPL | −0.133 | 0.034 | 0.009 | 0.019 | −0.002 | −0.001 |
+| SIRI | 0.420 | 0.342 | 0.105 | 0.202 | 0.252 | 0.233 |
+
+The weighted mid, mid + spread·(I − ½), overshoots. On AAPL, where the spread is often two
+ticks, it's worse than the plain mid (R² −0.133) and the micro-price fixes that. For the
+next move, the micro-price beats the weighted mid on five of seven stocks and loses on CSCO
+and SIRI. Except on SIRI, whose queues are 667 lots deep and whose mid
+barely moves, neither says much about the mid a minute out: the imbalance is about the next
+tick, not the next minute.
 
 ## Tests
 
@@ -164,6 +268,7 @@ parsing and no network.
 - the bitset's next-price search against a `std::set` on ladders of up to 3 million prices, dense and sparse;
 - the feed decoder's field offsets on hand-built messages, and that a message cut short stops it cleanly;
 - the feed replay on a scripted day: executions in and out of turn, a replace losing its place, unknown orders, orders off the ladder, crosses and hidden trades, and that the recorded operations rebuild the same book;
+- the micro-price against a two-state chain solved by hand, and that merging two halves gives the same answer;
 - the random number generator against splitmix64's reference output, and every sampler's mean and variance;
 - the quoter's formulas by hand, and that its quotes never cross each other or the book, over 100,000 random states;
 - that a day replays exactly from its seed, that two quoters on the same day see the same fair value, and that the markouts sum to the day's PnL.
@@ -178,6 +283,13 @@ ThreadSanitizer.
   in results/mm.md is enormous; compare quoters to each other, not to real strategies.
 - The market is a model with chosen parameters. I picked them so the spread, the mid's
   tracking error and the informed share looked plausible, not by fitting a real stock.
+- The Nasdaq results are one day. The micro-price is fitted on that day's morning and
+  scored on its afternoon, which is out of sample but not a different day.
+- Markouts on the Nasdaq day cover displayed orders only, and leave out the rebate for
+  adding liquidity, which isn't in the feed.
+- 0.54% of executions on the Nasdaq day hit an order a few lots back in the queue rather
+  than the one at its front. The feed doesn't say why, so the book treats them as
+  executions of the order named.
 - The samplers use `log`, `cos` and `exp`, so another platform's maths library could
   change the last digits. On one machine every run is identical.
 - The horizon τ stands in for Avellaneda–Stoikov's closing time. The exact stationary
@@ -192,12 +304,14 @@ ThreadSanitizer.
 | `itch.h` | the Nasdaq ITCH 5.0 decoder |
 | `feed.h` | replays the feed through the book, and checks it |
 | `rng.h` | xoshiro256** and the samplers |
+| `micro.h` | the micro-price |
 | `stats.h` | summaries and least squares through the normal equations |
 | `timing.h` | the clock, fences and per-operation timing |
 | `sim.h`, `sim.cpp` | the market, the quoters, one simulated day |
 | `mm.cpp` | calibration, the γ search, the held-out comparison |
 | `bench.cpp` | the engine benchmark |
 | `extract.cpp` | splits the day's feed by stock |
+| `nasdaq.cpp` | the engine and the market statistics on the Nasdaq day |
 | `fetch.sh` | downloads the Nasdaq sample day |
 | `test.cpp` | the tests |
-| `results/` | the output of `make results` |
+| `results/` | the output of `make real` and `make results` |

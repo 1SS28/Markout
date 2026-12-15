@@ -5,7 +5,7 @@ STD = -std=c++20
 HEADERS = book.h rng.h stats.h sim.h
 STOCKS = AAPL MSFT INTC CSCO AMD QQQ AMZN SIRI
 
-all: mm bench tests extract
+all: mm bench tests extract nasdaq
 
 mm: mm.cpp sim.cpp $(HEADERS)
 	$(CXX) $(STD) $(CXXFLAGS) -o $@ mm.cpp sim.cpp
@@ -13,11 +13,14 @@ mm: mm.cpp sim.cpp $(HEADERS)
 bench: bench.cpp book.h rng.h timing.h
 	$(CXX) $(STD) $(CXXFLAGS) -o $@ bench.cpp
 
-tests: test.cpp sim.cpp $(HEADERS) itch.h feed.h
+tests: test.cpp sim.cpp $(HEADERS) itch.h feed.h micro.h
 	$(CXX) $(STD) $(CXXFLAGS) -o $@ test.cpp sim.cpp
 
 extract: extract.cpp itch.h
 	$(CXX) $(STD) $(CXXFLAGS) -o $@ extract.cpp
+
+nasdaq: nasdaq.cpp book.h itch.h feed.h micro.h stats.h timing.h sim.h
+	$(CXX) $(STD) $(CXXFLAGS) -o $@ nasdaq.cpp
 
 test: tests
 	./tests
@@ -36,12 +39,16 @@ data: extract
 	sh fetch.sh
 	gzip -dc data/07302019.NASDAQ_ITCH50.gz | ./extract data $(STOCKS)
 
-# every number in the README: about a minute on 14 cores
+# the real day; needs make data
+real: nasdaq
+	./nasdaq -r 32 -t results/targets.txt $(STOCKS:%=data/%.itch) > results/nasdaq.md
+
+# the engine benchmark and the simulated market: about a minute on 14 cores
 results: mm bench
 	./bench > results/bench.md
 	./mm > results/mm.md
 
 clean:
-	rm -rf mm bench tests extract out
+	rm -rf mm bench tests extract nasdaq out
 
-.PHONY: all test check data results clean
+.PHONY: all test check data real results clean

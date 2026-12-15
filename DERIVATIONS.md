@@ -131,6 +131,77 @@ then positively correlated, and
 is smaller than it would be from independent days. The "CI narrower by" column in
 results/mm.md is √(Var X + Var Y) ÷ sd(X − Y).
 
+## The micro-price
+
+`MicroPrice` in [micro.h](micro.h), from Stoikov, "The micro-price: a high-frequency
+estimator of future prices" (Quantitative Finance, 2018).
+
+The state is x = (I, S): the queue imbalance I = Q_bid / (Q_bid + Q_ask) at the touch,
+cut into tenths, and the spread S in ticks. The micro-price is the mid the book is
+expected to reach once the current imbalance has played out:
+
+    P_micro = lim_{i→∞} E[M_{τᵢ} | X_t = x]
+
+where τᵢ is the time of the i-th change of the mid after t. Write it as the mid plus
+G(x) = g¹(x) + g²(x) + ..., where gⁱ is the expected size of the i-th move.
+
+### The first move
+
+From x, one step either leaves the mid alone and moves the state to y, with probability
+Q(x, y), or moves the mid by some k, with expected move r(x) = Σ_k k·P(move k | x).
+Conditioning on that step,
+
+    g¹ = r + Q·g¹   ⇒   g¹ = (1 − Q)⁻¹ r
+
+The code counts transitions between consecutive samples: Q(x, y) is the share of steps
+from x that land in y with no move, and r(x) is the sum of the moves from x over the steps
+from x.
+
+### The moves after it
+
+Let T(x, y) be the probability that a step from x moves the mid and lands in y. Then
+B = (1 − Q)⁻¹T is the distribution of the state just after the first move, given where
+the chain started, and by the Markov property
+
+    gⁱ⁺¹ = B·gⁱ   so   G = g¹ + B·g¹ + B²·g¹ + ...
+
+### Why the sum converges
+
+Every observation is added twice: as seen, and mirrored, with I → 1 − I and the move
+negated. That makes g¹ odd under the mirror and B even, so the chain has no drift: B
+mixes toward a distribution that is symmetric under the mirror, against which g¹
+averages to zero, and Bⁱ·g¹ → 0. The code stops at six terms. On the Nasdaq data the
+sixth term is at most 0.0003 ticks, and six terms differ from 200 by under 0.0001.
+
+### Against the weighted mid
+
+The weighted mid is (Q_bid·P_ask + Q_ask·P_bid) / (Q_bid + Q_ask) = mid + S·(I − ½). It
+says a nearly empty ask means the price is about to be the ask. For MSFT, INTC, CSCO, AMD
+and QQQ, the micro-price at the extreme tenths of I is 17–33% closer to the mid than that,
+because the next move goes the way I points less often than I suggests (84% up for MSFT
+when I ≥ 0.9, not 95%), and some moves come back. For AAPL and SIRI the two nearly agree.
+
+### Out-of-sample R²
+
+    R² = 1 − Σ(y − f)² / Σy²
+
+where y is the mid's realised change and f the forecast. The denominator is the error of
+forecasting no change, so 0 means no better than the plain mid and a negative value means
+worse. With a mean change near zero this is the usual R² to within rounding.
+
+## Markouts on the real feed
+
+`nasdaq.cpp`.
+
+The same identity as in the simulator, from the side of whoever was resting: for every
+displayed order hit, s·(m_{t+h} − p) per share, s = +1 if it was a bid. A cent on 100
+shares is $1, so per share in ticks is dollars per lot, the simulator's unit. The edge is
+s·(m_before − p): half the spread when the touch is one tick wide. m_{t+h} is the mid as
+of the first point of a 100 ms grid at or after t + h. "Lost by 60 s" is
+(edge − markout at 60 s) ÷ edge, so above 100% means the price moved against the order by
+more than the edge it was filled with. Exchange rebates, about 0.2–0.3 cents a share for
+adding liquidity on Nasdaq, aren't in the data and aren't added.
+
 ## Timing below the clock's resolution
 
 `bench.cpp`.

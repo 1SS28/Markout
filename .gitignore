@@ -2,6 +2,7 @@ mm
 bench
 tests
 extract
+nasdaq
 out/
 *.o
 *.dSYM/
