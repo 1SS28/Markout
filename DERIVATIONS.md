@@ -71,14 +71,14 @@ lot, and the half-spread is 0.33 + 0.53 ≈ 0.86 ticks.
 
 `mm.cpp`, the calibration loop.
 
-The fixed quoter runs at six distances from the mid. Each second a quote is up counts as
+The fixed quoter runs at ten distances from the mid, and the fit uses the six out to 3 ticks. Each second a quote is up counts as
 one unit of exposure. Fills in a second are Poisson with mean λ(δ), so the maximum
 likelihood estimate of λ at a distance is fills ÷ exposure. Then
 
     ln λ(δ) = ln A − kδ
 
 is a straight line, fitted by least squares through the six (mean distance, ln rate)
-points. The distance is measured to everyone else's mid when the quote goes up.
+points. Further out, fills come almost only from jumps, and the line bends. The distance is measured to everyone else's mid when the quote goes up.
 
 ## σ²
 
@@ -201,6 +201,49 @@ of the first point of a 100 ms grid at or after t + h. "Lost by 60 s" is
 (edge − markout at 60 s) ÷ edge, so above 100% means the price moved against the order by
 more than the edge it was filled with. Exchange rebates, about 0.2–0.3 cents a share for
 adding liquidity on Nasdaq, aren't in the data and aren't added.
+
+## Fitting the simulator to a real day
+
+`fit.cpp`.
+
+The method of simulated moments: pick parameters θ to minimise
+
+    L(θ) = Σⱼ (ln mⱼ(θ) − ln m̂ⱼ)²
+
+over seven statistics mⱼ, each the average over 60 simulated days with no maker, against
+the same statistic m̂ⱼ measured on the real day. Logs make each statistic count the same
+whatever its scale. The 60 days use the same seeds for every θ (common random numbers
+again), so L is a deterministic function of θ and the search never accepts a move because
+of luck.
+
+Each statistic is mostly set by one parameter, which is what lets seven be fitted to seven:
+
+| Statistic | mostly set by |
+|---|---|
+| mid variance per second | σ, the fair value's step |
+| spread | bg_offset, how far back background makers post |
+| depth at the touch | bg_rate, how often they post |
+| taker orders a second | noise_rate |
+| lots per taker order | noise_size |
+| edge lost by 60 s | inf_rate, the informed traders' arrival rate |
+| depth 1 to 5 ticks behind the touch | bg_deep, the rate of a second group of background orders posted 1 to 8 ticks further back |
+
+The search moves one parameter at a time by a factor, keeps any move that lowers L, and
+shrinks the factor (to its square root) once a full pass over the seven finds nothing. A
+probability p moves through its odds, p/(1 − p) times the factor, so it stays inside (0, 1).
+
+The search is local, so it runs from two starts: the hand-built market, and a tight book
+that posts 90% of its orders at the innermost price with the deep group behind it. The
+tight book ends lower, 0.158 against 0.239. Two of its parameters reach their bounds.
+bg_offset reaches 0.9999, so the first group posts only at the innermost price and the deep
+group supplies all the depth behind it. noise_size reaches 1, so every noise order is one
+lot and the larger real orders have to come from informed traders.
+
+The spread still ends at 1.57 ticks against Microsoft's 1.24, and the touch at 8.0 lots
+against 6.0. One rate, bg_rate, refills the touch, so a faster rate narrows the spread and
+deepens the touch together, and the fit settles between them. A model that matched both
+would need the touch refilled by orders that don't stay, like a maker who joins the best
+price only when it's empty.
 
 ## Timing below the clock's resolution
 

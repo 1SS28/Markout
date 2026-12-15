@@ -1,6 +1,10 @@
 #include "sim.h"
 
+#include <atomic>
 #include <cassert>
+#include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "rng.h"
@@ -42,7 +46,7 @@ struct MakerFill {
 
 }  // namespace
 
-DayStats run_day(const Params& p, const Quoter& q, uint64_t seed, int day, Book& book, Ols* fit) {
+DayStats run_day(const Params& p, const Quoter& q, uint64_t seed, int day, Book& book, Ols* fit, MicroPrice* micro) {
     book.clear();
     // one stream per process, so a quoter's choices never shift another process's draws
     Rng rv(seed_of(seed, uint64_t(day), 1)), rb(seed_of(seed, uint64_t(day), 2)),
@@ -52,7 +56,10 @@ DayStats run_day(const Params& p, const Quoter& q, uint64_t seed, int day, Book&
     std::vector<std::vector<OrderId>> wheel(W);
     std::vector<Fill> fills;
     fills.reserve(64);
-    std::vector<MakerFill> mine;
+    std::vector<MakerFill> mine, hit;  // the maker's fills, and every resting order's
+    const bool states = micro || q.kind == Quoter::Micro;
+    std::vector<int> state(states ? size_t(p.steps) : 0);
+    std::vector<double> shift(q.kind == Quoter::Micro ? size_t(p.steps) : 0);
     std::vector<OrderId> stale;
     std::vector<double> hist(size_t(p.bg_lag + 1), p.start);
     std::vector<double> mid(size_t(p.steps)), xs(fit ? size_t(p.steps) * kFeatures : 0);
@@ -70,10 +77,12 @@ DayStats run_day(const Params& p, const Quoter& q, uint64_t seed, int day, Book&
         return o.bid >= 0 && o.ask < ticks ? 0.5 * (o.bid + o.ask) : ref;
     };
     auto settle = [&](double m, int t) {
+        if (t >= 0 && !fills.empty()) s.takers += 1;
         for (const Fill& f : fills) {
             if (t >= 0) {
                 s.volume += f.qty;
                 if (f.taker_owner == kInformed) s.informed_volume += f.qty;
+                hit.push_back(MakerFill{t, f.taker_side == Side::Buy ? -1 : 1, f.px, f.qty, m, f.taker_owner});
             }
             step_flow += f.taker_side == Side::Buy ? f.qty : -f.qty;
             if (f.maker_owner != kMaker) continue;
@@ -106,14 +115,17 @@ DayStats run_day(const Params& p, const Quoter& q, uint64_t seed, int day, Book&
         for (int32_t b = book.best_bid(); b >= 0 && b >= lagged; b = book.bid_at_or_below(b - 1)) book.each_at(Side::Buy, b, mark);
         for (OrderId id : stale) book.cancel(id);
         stale.clear();
-        for (int sd = 0; sd < 2; ++sd) {
-            int k = rb.poisson(p.bg_rate);
+        // the deep group draws nothing when it's off, so the hand-built market's streams are untouched
+        for (int sd = 0; sd < 4; ++sd) {
+            const bool deep = sd >= 2;
+            if (deep && p.bg_deep <= 0) break;
+            int k = rb.poisson(deep ? p.bg_deep : p.bg_rate);
             for (int i = 0; i < k; ++i) {
-                int d = rb.geometric(p.bg_offset);
+                int d = deep ? 1 + rb.below(p.bg_deep_ticks) : rb.geometric(p.bg_offset);
                 int32_t size = 1 + rb.below(p.bg_max);
                 int life = std::min(W - 1, 1 + rb.geometric(1.0 / p.bg_life));
                 // post only, like the maker
-                OrderId id = sd == 0
+                OrderId id = sd % 2 == 0
                     ? book.limit(Side::Buy, std::min(int32_t(std::ceil(lagged)) - 1 - d, book.best_ask() - 1), size, kBackground, fills)
                     : book.limit(Side::Sell, std::max(int32_t(std::floor(lagged)) + 1 + d, book.best_bid() + 1), size, kBackground, fills);
                 assert(fills.empty());
@@ -162,9 +174,16 @@ DayStats run_day(const Params& p, const Quoter& q, uint64_t seed, int day, Book&
         s.inv_abs += std::abs(inv);
         s.inv_max = std::max(s.inv_max, double(std::abs(inv)));
         int32_t depth = o.bid_qty + o.ask_qty;
+        s.depth += 0.5 * depth;
+        int32_t further = 0;
+        for (int32_t j = 1; j <= 5; ++j)
+            further += (o.bid >= 0 ? book.qty_at(Side::Buy, o.bid - j) : 0) + (o.ask < ticks ? book.qty_at(Side::Sell, o.ask + j) : 0);
+        s.behind += 0.5 * further;
         View v{t, o.bid, o.ask, o.bid_qty, o.ask_qty, m,
                {1, depth > 0 ? double(o.bid_qty - o.ask_qty) / depth : 0, fast, slow, trend}, inv};
         if (fit) std::copy(v.x, v.x + kFeatures, xs.begin() + std::ptrdiff_t(size_t(t) * kFeatures));
+        if (states) state[size_t(t)] = o.bid >= 0 && o.ask < ticks ? micro_state(v) : -1;
+        if (q.kind == Quoter::Micro) shift[size_t(t)] = q.fair(v) - m;
 
         // the maker requotes; an unchanged price keeps its place in the queue
         Quotes qt = q.quote(v);
@@ -220,6 +239,23 @@ DayStats run_day(const Params& p, const Quoter& q, uint64_t seed, int day, Book&
     s.mkt_spread /= std::max(1.0, spread_steps);
     s.track /= double(N);
     s.inv_abs /= double(N);
+    s.depth /= double(N);
+    s.behind /= double(N);
+    for (const MakerFill& f : hit) {
+        double sg = f.sgn, qty = f.qty;
+        s.rest_edge += sg * (f.mid - f.px) * qty;
+        s.rest_markout += sg * (mid[std::min(N - 1, size_t(f.t) + L)] - f.px) * qty;
+        s.rest_lots += qty;
+    }
+    if (micro)
+        for (size_t t = 0; t + 1 < N; ++t)
+            if (state[t] >= 0 && state[t + 1] >= 0) micro->add(state[t], state[t + 1], mid[t + 1] - mid[t]);
+    if (q.kind == Quoter::Micro)
+        for (size_t t = 0; t + size_t(p.fair_horizon) < N; ++t) {
+            double y = mid[t + size_t(p.fair_horizon)] - mid[t];
+            s.micro_sse += (y - shift[t]) * (y - shift[t]);
+            s.micro_sst += y * y;
+        }
 
     if (fit) {
         for (size_t t = 0; t + size_t(p.fair_horizon) < N; ++t) {
@@ -227,4 +263,74 @@ DayStats run_day(const Params& p, const Quoter& q, uint64_t seed, int day, Book&
         }
     }
     return s;
+}
+
+std::vector<DayStats> run_days(const Params& p, const Quoter& q, uint64_t seed, int days, int threads,
+                               std::vector<Ols>* fits, MicroPrice* micro) {
+    std::vector<DayStats> out(static_cast<size_t>(days));
+    if (fits) fits->assign(size_t(days), Ols(kFeatures));
+    std::atomic<int> next{0};
+    std::mutex merge;
+    auto work = [&] {
+        Book book(p.ticks, 4096);
+        MicroPrice mine(kMicroBuckets, kMicroSpreads);
+        for (int d; (d = next++) < days;)
+            out[size_t(d)] = run_day(p, q, seed, d, book, fits ? &(*fits)[size_t(d)] : nullptr, micro ? &mine : nullptr);
+        if (micro) {
+            std::lock_guard<std::mutex> lock(merge);
+            micro->merge(mine);
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int i = 0; i < threads; ++i) pool.emplace_back(work);
+    for (auto& t : pool) t.join();
+    return out;
+}
+
+namespace {
+
+struct Field {
+    const char* name;
+    double Params::*real;
+    int Params::*whole;
+};
+
+const Field kFields[] = {
+    {"sigma", &Params::sigma, nullptr},         {"jump_p", &Params::jump_p, nullptr},
+    {"jump", &Params::jump, nullptr},           {"bg_lag", nullptr, &Params::bg_lag},
+    {"bg_rate", &Params::bg_rate, nullptr},     {"bg_offset", &Params::bg_offset, nullptr},
+    {"bg_life", &Params::bg_life, nullptr},     {"bg_max", nullptr, &Params::bg_max},
+    {"noise_rate", &Params::noise_rate, nullptr}, {"noise_size", &Params::noise_size, nullptr},
+    {"inf_rate", &Params::inf_rate, nullptr},   {"inf_edge", &Params::inf_edge, nullptr},
+    {"inf_size", nullptr, &Params::inf_size},   {"bg_deep", &Params::bg_deep, nullptr},
+    {"bg_deep_ticks", nullptr, &Params::bg_deep_ticks},
+};
+
+}  // namespace
+
+bool read_params(const char* path, Params& p) {
+    FILE* f = std::fopen(path, "r");
+    if (!f) return false;
+    char name[64];
+    double v;
+    bool ok = true;
+    while (std::fscanf(f, "%63s %lf", name, &v) == 2) {
+        bool known = false;
+        for (const Field& k : kFields)
+            if (!std::strcmp(name, k.name)) {
+                if (k.real) p.*k.real = v;
+                else p.*k.whole = int(v);
+                known = true;
+            }
+        ok = ok && known;
+    }
+    std::fclose(f);
+    return ok;
+}
+
+void write_params(FILE* f, const Params& p) {
+    for (const Field& k : kFields) {
+        if (k.real) std::fprintf(f, "%s %.6g\n", k.name, p.*k.real);
+        else std::fprintf(f, "%s %d\n", k.name, p.*k.whole);
+    }
 }

@@ -13,7 +13,8 @@ and whether reading the order flow helps.
 Everything runs on my own order book, so fills depend on price, queue position and
 who else is resting at the same price, not on a formula. Results come from 10,000
 simulated trading days held out from the 500 days used for tuning. A day of Nasdaq data
-checks the engine against real order flow and measures the same things on real stocks.
+checks the engine against real order flow, measures the same things on real stocks, and
+gives the simulator a real stock to be fitted to.
 
 ## Running
 
@@ -21,13 +22,14 @@ checks the engine against real order flow and measures the same things on real s
     make test       # unit tests
     make check      # unit tests, then checks the thread count changes no output
     make data       # downloads Nasdaq's sample day (3.7 GB) and splits out eight stocks
-    make real       # the Nasdaq results, into results/
-    make results    # the benchmark and the simulated market, into results/; about a minute on 14 cores
+    make real       # the Nasdaq results and the fit to Microsoft, into results/
+    make results    # the benchmark and both simulated markets, into results/
 
-`./mm [days] [threads] [seed] [train_days]`, `./bench [messages] [replays] [seed]` and
-`./nasdaq [-r replays] [-t targets.txt] files...` take their settings on the command line.
-The defaults are what the make targets run. The Nasdaq data isn't in the repo: `make data`
-fetches it from Nasdaq's public sample files.
+`./mm [days] [threads] [seed] [train_days] [market.params]`, `./bench [messages]
+[replays] [seed]`, `./nasdaq [-r replays] [-t targets.txt] files...` and `./fit
+<targets.txt> <stock> [days] [threads] [out.params]` take their settings on the command
+line. The defaults are what the make targets run. The Nasdaq data isn't in the repo:
+`make data` fetches it from Nasdaq's public sample files.
 
 ## The market
 
@@ -47,13 +49,16 @@ A day is 23,400 one second steps (6.5 hours). Each step:
    one lot a side and requotes every second. An unchanged price keeps its place in the
    queue, quotes are post-only, and inventory is capped at 25 lots.
 
+A second group of background makers, posting 1 to 8 ticks further back, is off here. The
+market fitted to Microsoft below needs it.
+
 On held-out days the market everyone else makes has a mean spread of 1.67 ticks and
 trades 22,807 lots a day. Its mid sits 0.99 ticks from fair value on average, and 18% of
 volume is informed.
 
-## The three quoters
+## The four quoters
 
-Fixed quotes the mid ± h and ignores inventory until the cap. Of h = 0.5 to 3.0, h = 1.0
+Fixed quotes the mid ± h and ignores inventory until the cap. Of h = 0.5 to 8.0, h = 1.0
 had the best Sharpe on training days.
 
 Inventory is Avellaneda–Stoikov with a rolling horizon τ = 300 s in place of a
@@ -63,14 +68,22 @@ closing time. It quotes around a reservation price that leans against inventory 
 
 σ² and k come from the training days. σ² = 0.311 ticks² per second, from one-minute
 mid changes. k = 1.87 per tick comes from fitting λ(δ) = A·e^(−kδ) to the fill rates of
-the fixed quoter at six distances (R² 0.993 on the log rates).
+the fixed quoter at the six distances out to 3 ticks (R² 0.993 on the log rates). Further
+out, fills come almost only from jumps and the exponential stops fitting.
 
 Flow is the same, but centred on the mid plus a forecast of the mid's next 10
 seconds. The forecast is a least-squares fit on five things the maker can see: an
 intercept, the queue imbalance at the touch, signed taker volume decayed fast and
 slow, and the mid's change over the last 5 seconds.
 
-γ for both came from a grid on training days, picking the best Sharpe: 0.007 for both.
+Micro is the same again, centred on the micro-price: where the mid is expected to go
+given the queue imbalance and the spread, from a Markov chain fitted to the touch's
+step-to-step transitions on the training days. It's the same estimator as on the Nasdaq
+day below.
+
+Each picks its own γ from a grid of 0.001 to 0.2 on training days, by Sharpe: 0.007 for
+Inventory and Micro, 0.005 for Flow. The held-out days also run Flow at Inventory's γ, so
+one comparison is the whole strategy and the other is only where the quotes are centred.
 The algebra behind every formula is in [DERIVATIONS.md](DERIVATIONS.md).
 
 ## Results
@@ -82,45 +95,57 @@ same days.
 |---|---:|---:|---:|---:|---:|
 | Fixed, h = 1.0 | $287 | [264, 310] | $1,191 | 1,450 | 11.8 lots |
 | Inventory, γ = 0.007 | $280 | [278, 281] | $65 | 1,699 | 0.4 lots |
-| Flow, γ = 0.007 | $267 | [266, 268] | $58 | 1,683 | 0.3 lots |
+| Flow, γ = 0.005 | $294 | [293, 295] | $64 | 1,827 | 0.4 lots |
+| Micro, γ = 0.007 | $270 | [269, 272] | $67 | 1,735 | 0.4 lots |
+| Flow at Inventory's γ = 0.007 | $270 | [269, 271] | $58 | 1,675 | 0.3 lots |
 
 ### Inventory
 
 Skewing quotes against inventory cut the sd of daily PnL 18× ($1,191 to $65) and mean
-inventory from 11.8 lots to 0.4. Expected PnL didn't move: the paired difference is −$7 a day, 95% CI [−31, +16]. The fixed quoter
-reaches its 25 lot cap almost every day, and fair value moves 86 ticks over a session
-(sd), so its PnL is mostly a bet on direction.
+inventory from 11.8 lots to 0.4. Expected PnL didn't move: the paired difference is −$7 a
+day, 95% CI [−31, +16]. The fixed quoter reaches its 25 lot cap almost every day, and
+fair value moves 86 ticks over a session (sd), so its PnL is mostly a bet on direction.
 
 ### Adverse selection
 
 A markout is s·(mid h seconds after the fill − fill price), with s = +1 when the maker
-bought. At the moment of the fill the fixed quoter earns 0.73 ticks a lot against the mid. Sixty seconds
-later 0.18 is left: 75% went to adverse selection. Informed traders took 21% of the lots
-it traded and cost it $1.86 a lot, while noise traders paid it $0.76 a lot.
+bought. At the moment of the fill the fixed quoter earns 0.73 ticks a lot against the
+mid. Sixty seconds later 0.18 is left: 75% went to adverse selection. Informed traders
+took 21% of the lots it traded and cost it $1.86 a lot, while noise traders paid it $0.76
+a lot.
 
 | Quoter | spread at fill | 10 s | 60 s | lost by 60 s |
 |---|---:|---:|---:|---:|
 | Fixed | 0.731 | 0.191 | 0.184 | 75% |
 | Inventory | 0.596 | 0.157 | 0.165 | 72% |
-| Flow | 0.509 | 0.149 | 0.159 | 69% |
+| Flow | 0.518 | 0.152 | 0.161 | 69% |
+| Micro | 0.592 | 0.147 | 0.156 | 74% |
 
 ### Order flow
 
-The forecast explains 1.9% of 10-second mid moves out of sample (2.0% in sample).
-Leaning on it cut the share lost to adverse selection from 72% to 69%, but the maker gave
-up 15% of the spread it captured to get there. Net, it earned $12.5 a day less than
-Inventory (95% CI [11.5, 13.4]). Its sd was 10% lower, so its Sharpe was higher, but that
-came from holding less inventory, which a larger γ also buys. On training days Flow beat Inventory at every γ up to 0.005 and
-lost above it. Sharpe picked 0.007, where it loses, and I kept that choice rather than
-re-pick on held-out days.
+The forecast explains 1.9% of 10-second mid moves out of sample. Its value shows up in
+γ. At Inventory's γ, centring on the forecast cuts the share lost to adverse selection
+from 72% to 69%, but gives up 14% of the spread captured to get there, and earns $9.7 a
+day less (95% CI [8.8, 10.6]). Left to pick its own γ on training days, Flow takes 0.005
+and quotes tighter: it trades 8% more, still loses only 69%, and earns $14.3 a day more
+than Inventory (95% CI [13.4, 15.3]) with the same sd.
+
+### The micro-price
+
+At a one-tick spread the fitted micro-price leans up to a quarter of a tick toward the
+thin side of the book, but out of sample it says nothing about the mid 10 seconds later
+(R² −0.002). Centring on it costs $9.3 a day against Inventory at the same γ (95% CI
+[9.0, 9.6]). On the training days the mid does tick toward the thin side first, which is
+where that quarter tick comes from, but here the move doesn't last.
 
 ### Paired days
 
 Every quoter sees the same fair value path and arrivals, because each random process
-draws from its own stream, seeded from the run's seed, the day and the process. That's common random numbers: paired
-differences cancel the market noise two quoters share. Flow minus Inventory has an
-interval 1.8× narrower than independent days would give. Against Fixed it doesn't help,
-because Fixed's inventory swamps everything.
+draws from its own stream, seeded from the run's seed, the day and the process. That's
+common random numbers: paired differences cancel the market noise two quoters share.
+Micro minus Inventory has an interval 5.7× narrower than independent days would give, and
+Flow minus Inventory at the same γ 1.8×. Against Fixed it doesn't help, because Fixed's
+inventory swamps everything.
 
 ## The matching engine
 
@@ -220,7 +245,8 @@ within a second. A one-tick stock's resting order earns half a tick when it's hi
 seconds later it's down 0.17 to 0.75 ticks. That's before Nasdaq's rebate for adding
 liquidity, roughly 0.2 to 0.3 cents a share, which the feed doesn't show. So quoting at
 the touch can only pay through something this table leaves out: the rebate, a place near
-the front of the queue, or knowing when to step away.
+the front of the queue, or knowing when to step away. This is the market the simulator
+is fitted to below.
 
 ### Queue imbalance and the micro-price
 
@@ -260,6 +286,55 @@ and SIRI. Except on SIRI, whose queues are 667 lots deep and whose mid
 barely moves, neither says much about the mid a minute out: the imbalance is about the next
 tick, not the next minute.
 
+## The market fitted to Microsoft
+
+The hand-built market's parameters are guesses. [fit.cpp](fit.cpp) fits seven of them to
+Microsoft's day by simulated moments: it searches for the parameters whose simulated
+days, with no maker in them, best match seven statistics measured on the feed
+([results/fit-msft.md](results/fit-msft.md)).
+
+| Statistic | MSFT | fitted |
+|---|---:|---:|
+| mean spread | 1.24 ticks | 1.57 ticks |
+| depth at the touch, a side | 6.0 lots | 8.0 lots |
+| depth 1 to 5 ticks behind the touch, a side | 59.6 lots | 52.8 lots |
+| mid variance per second | 0.532 ticks² | 0.529 ticks² |
+| taker orders a second | 0.66 | 0.65 |
+| lots per taker order | 1.71 | 1.71 |
+| edge lost by 60 s | 195% | 189% |
+
+Five of the seven land within 12%. The spread and the depth at the touch don't: one rate
+refills the touch, so a faster rate narrows the spread and deepens the touch together, and
+the fit settles between them.
+
+The first version fitted six statistics, without the depth behind the touch, and left the
+book empty there. When a taker cleared the touch, the next price could be a quoter 8 ticks
+out, which made $1,900 a day catching those orders. Fitting the depth behind the touch
+removed it.
+
+On 10,000 held-out days of the fitted market ([results/mm-msft.md](results/mm-msft.md)),
+54% of the volume is informed:
+
+| Quoter | PnL/day | 95% CI | sd | fills/day |
+|---|---:|---:|---:|---:|
+| Fixed, h = 8.0 | −$4 | [−7, −2] | $138 | 3 |
+| Inventory, γ = 0.2 | $0 | [0, 0] | $1 | 0 |
+| Micro, γ = 0.2 | $0 | [0, 0] | $1 | 0 |
+| Flow, γ = 0.007 | $464 | [463, 466] | $63 | 2,006 |
+
+Without a forecast nothing makes money. Every fixed spread from 0.5 to 8 ticks lost on
+the training days, and so did Inventory and Micro at every γ until they quote so wide they
+never trade. Flow earns 0.27 ticks a lot against the mid at the fill and still has 86% of
+it a minute later.
+
+That result says more about the model than about Microsoft. Flow's regression explains
+15.4% of 10-second mid moves in the fitted market, out of sample. The same regression, on
+the same five inputs, explains 1.7% of them on Microsoft's afternoon
+([results/nasdaq.md](results/nasdaq.md)). The fitted market is about nine times as
+predictable from its order flow as Microsoft was, and none of the seven statistics
+measure that. Fitting that R² as an eighth would be the next step. The micro-price doesn't
+help here either (R² 0.001).
+
 ## Tests
 
 [test.cpp](test.cpp) checks:
@@ -271,7 +346,7 @@ tick, not the next minute.
 - the micro-price against a two-state chain solved by hand, and that merging two halves gives the same answer;
 - the random number generator against splitmix64's reference output, and every sampler's mean and variance;
 - the quoter's formulas by hand, and that its quotes never cross each other or the book, over 100,000 random states;
-- that a day replays exactly from its seed, that two quoters on the same day see the same fair value, and that the markouts sum to the day's PnL.
+- that a day replays exactly from its seed, that two quoters on the same day see the same fair value, that the markouts sum to the day's PnL, that the deep group of background orders fills in behind the touch without moving the fair value path, and that a parameter file reads back as written.
 
 `make check` also runs the experiment at 1 and 3 threads and fails unless the output is
 byte for byte the same. CI repeats it under AddressSanitizer with UBSan, and under
@@ -280,9 +355,12 @@ ThreadSanitizer.
 ## Limits
 
 - No fees, rebates or latency race, and the maker trades one lot. That's why every Sharpe
-  in results/mm.md is enormous; compare quoters to each other, not to real strategies.
-- The market is a model with chosen parameters. I picked them so the spread, the mid's
-  tracking error and the informed share looked plausible, not by fitting a real stock.
+  in results/ is enormous; compare quoters to each other, not to real strategies.
+- The first market's parameters were picked by hand so the spread, the mid's tracking
+  error and the informed share looked plausible. The second is fitted to one stock on one
+  day, by seven statistics. Its spread and touch are 27% and 34% wider and deeper than
+  Microsoft's, and it is about nine times as predictable from order flow, which none of the
+  seven measure.
 - The Nasdaq results are one day. The micro-price is fitted on that day's morning and
   scored on its afternoon, which is out of sample but not a different day.
 - Markouts on the Nasdaq day cover displayed orders only, and leave out the rebate for
@@ -303,8 +381,8 @@ ThreadSanitizer.
 | `book.h` | order book, matching, the price bitset |
 | `itch.h` | the Nasdaq ITCH 5.0 decoder |
 | `feed.h` | replays the feed through the book, and checks it |
-| `rng.h` | xoshiro256** and the samplers |
 | `micro.h` | the micro-price |
+| `rng.h` | xoshiro256** and the samplers |
 | `stats.h` | summaries and least squares through the normal equations |
 | `timing.h` | the clock, fences and per-operation timing |
 | `sim.h`, `sim.cpp` | the market, the quoters, one simulated day |
@@ -312,6 +390,7 @@ ThreadSanitizer.
 | `bench.cpp` | the engine benchmark |
 | `extract.cpp` | splits the day's feed by stock |
 | `nasdaq.cpp` | the engine and the market statistics on the Nasdaq day |
+| `fit.cpp` | fits the simulated market to a real stock |
 | `fetch.sh` | downloads the Nasdaq sample day |
 | `test.cpp` | the tests |
 | `results/` | the output of `make real` and `make results` |

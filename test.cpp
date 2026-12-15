@@ -582,8 +582,48 @@ static void test_sim() {
 
     // the regression's inputs come out one row per scored step
     Ols fit(kFeatures);
-    run_day(p, fixed, 1, 3, book, &fit);
+    MicroPrice mp(kMicroBuckets, kMicroSpreads);
+    run_day(p, fixed, 1, 3, book, &fit, &mp);
     CHECK(fit.n() == size_t(p.steps - p.fair_horizon));
+    double seen = 0;
+    for (int x = 0; x < mp.states(); ++x) seen += mp.count(x);
+    CHECK(seen > 0.9 * p.steps && seen < p.steps);
+
+    // every lot a taker buys or sells comes off exactly one resting order
+    CHECK(a.takers > 0 && a.rest_lots == a.volume && c.rest_lots == c.volume);
+    // a micro-price of zero everywhere is the mid, so Micro quotes exactly as Inventory does
+    Quoter flat = inv;
+    flat.kind = Quoter::Micro;
+    DayStats d = run_day(p, flat, 1, 3, book);
+    CHECK(d.pnl == c.pnl && d.fills == c.fills && d.micro_sst > 0 && d.micro_sse == d.micro_sst);
+
+    // the deep group fills in behind the touch, and leaves the fair value path alone
+    Params deep = p;
+    deep.bg_deep = 1;
+    DayStats e = run_day(deep, fixed, 1, 3, book);
+    CHECK(e.fair_move == a.fair_move && e.behind > a.behind + 1);
+
+    // the thread count changes nothing
+    std::vector<DayStats> one = run_days(p, inv, 5, 6, 1), three = run_days(p, inv, 5, 6, 3);
+    bool same_days = true;
+    for (size_t i = 0; i < one.size(); ++i) same_days &= one[i].pnl == three[i].pnl && one[i].volume == three[i].volume;
+    CHECK(same_days);
+
+    // a fitted market's parameters survive the round trip through a file
+    Params q;
+    q.sigma = 0.6921;
+    q.bg_offset = 0.99531;
+    q.inf_size = 7;
+    q.bg_deep = 0.75;
+    const char* path = "test.params.tmp";
+    if (FILE* f = std::fopen(path, "w")) {
+        write_params(f, q);
+        std::fclose(f);
+    }
+    Params back;
+    CHECK(read_params(path, back) && back.sigma == q.sigma && back.bg_offset == q.bg_offset && back.inf_size == 7 &&
+          back.noise_rate == q.noise_rate && back.bg_deep == 0.75);
+    std::remove(path);
 }
 
 int main() {

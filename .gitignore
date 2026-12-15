@@ -3,6 +3,7 @@ bench
 tests
 extract
 nasdaq
+fit
 out/
 *.o
 *.dSYM/

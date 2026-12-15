@@ -1,0 +1,15 @@
+sigma 0.684501
+jump_p 0.001
+jump 8
+bg_lag 5
+bg_rate 0.800355
+bg_offset 0.99992
+bg_life 30
+bg_max 3
+noise_rate 0.502152
+noise_size 0.99996
+inf_rate 0.56225
+inf_edge 1
+inf_size 5
+bg_deep 1.91521
+bg_deep_ticks 8

@@ -3,8 +3,11 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <vector>
 
 #include "book.h"
+#include "micro.h"
 #include "stats.h"
 
 // prices in ticks ($0.01) and sizes in lots (100 shares), so a tick on a lot is $1
@@ -26,6 +29,10 @@ struct Params {
     double bg_offset = 0.35;  // geometric parameter for the distance back
     double bg_life = 30;      // mean steps an order rests before it is cancelled
     int bg_max = 3;           // size uniform on 1..bg_max
+    // a second group posts further back, uniform on 1..bg_deep_ticks behind the first; off in the
+    // hand-built market, and what keeps a fitted book from emptying behind its touch
+    double bg_deep = 0;       // new orders per side per step
+    int bg_deep_ticks = 8;
 
     // noise takers: market orders, either side with equal odds
     double noise_rate = 0.4;
@@ -60,13 +67,22 @@ struct View {
     int inv;                   // lots
 };
 
+// micro-price states for the maker: imbalance in tenths, spreads of 1 to 4 ticks
+inline constexpr int kMicroBuckets = 10, kMicroSpreads = 4, kMicroStates = kMicroBuckets * kMicroSpreads;
+
+inline int micro_state(const View& v) {
+    int32_t depth = v.bid_qty + v.ask_qty;
+    if (depth <= 0) return -1;
+    return micro_state(double(v.bid_qty) / depth, v.ask - v.bid, kMicroBuckets, kMicroSpreads);
+}
+
 struct Quotes {
     int32_t bid, ask;
     bool bid_on = true, ask_on = true;
 };
 
 struct Quoter {
-    enum Kind { Fixed, Inventory, Flow } kind = Fixed;
+    enum Kind { Fixed, Inventory, Flow, Micro } kind = Fixed;
     double half = 0.5;       // Fixed: distance either side of the mid
     double gamma = 0.01;     // risk aversion, per tick-lot
     double horizon = 300;    // steps of inventory risk the skew prices in
@@ -74,13 +90,16 @@ struct Quoter {
     // calibrated on training days
     double var = 1;          // mid variance per step, ticks^2
     double k = 1;            // fill intensity decay, per tick
-    double beta[kFeatures] = {};  // fair value shift per feature
+    double beta[kFeatures] = {};  // Flow: fair value shift per feature
+    double micro[kMicroStates] = {};  // Micro: the micro-price's shift from the mid, by state
 
     // where the maker thinks the stock is worth, before inventory
     double fair(const View& v) const {
         double c = v.mid;
         if (kind == Flow)
             for (int i = 0; i < kFeatures; ++i) c += beta[i] * v.x[i];
+        if (kind == Micro)
+            if (int x = micro_state(v); x >= 0) c += micro[x];
         return c;
     }
 
@@ -126,9 +145,28 @@ struct DayStats {
     double volume = 0, informed_volume = 0;
     double mid_var = 0;          // variance of one minute mid changes, per step
     double fair_move = 0;        // fair value at the close minus the open
+    double depth = 0;            // mean size at the touch per side, lots
+    double behind = 0;           // mean size 1 to 5 ticks behind the touch per side, lots
+    double takers = 0;           // taker orders that traded
+    // every resting order that was hit, the maker's included: s·(mid before − price)·qty and
+    // s·(mid a minute later − price)·qty, the measures a real day's feed gives
+    double rest_edge = 0, rest_markout = 0, rest_lots = 0;
+    // Micro: squared error of its shift against the mid's change over fair_horizon steps, and of zero
+    double micro_sse = 0, micro_sst = 0;
 };
 
 // one seeded session; the fair value path and every arrival come from streams keyed by
 // (seed, day), so two quoters run on the same day see the same market until they trade in it.
-// fit, if given, collects View::x -> mid change over fair_horizon steps
-DayStats run_day(const Params& p, const Quoter& q, uint64_t seed, int day, Book& book, Ols* fit = nullptr);
+// fit, if given, collects View::x -> mid change over fair_horizon steps; micro collects the
+// touch's transitions step to step
+DayStats run_day(const Params& p, const Quoter& q, uint64_t seed, int day, Book& book, Ols* fit = nullptr,
+                 MicroPrice* micro = nullptr);
+
+// days 0..days-1 across threads, returned in day order. fits, if given, gets one per day, merged
+// in order by the caller, so no result depends on the thread count
+std::vector<DayStats> run_days(const Params& p, const Quoter& q, uint64_t seed, int days, int threads,
+                               std::vector<Ols>* fits = nullptr, MicroPrice* micro = nullptr);
+
+// the market's parameters as "name value" lines, for a market fitted to a real stock
+bool read_params(const char* path, Params& p);
+void write_params(FILE* f, const Params& p);
